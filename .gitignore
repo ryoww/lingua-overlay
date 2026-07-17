@@ -1,0 +1,11 @@
+node_modules/
+dist/
+target/
+src-tauri/target/
+*.log
+.DS_Store
+.playwright-cli/
+output/playwright/
+model/
+.cache/
+inference-worker/.venv/

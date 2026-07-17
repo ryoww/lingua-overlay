@@ -1,0 +1,42 @@
+[package]
+name = "lingua-overlay"
+version = "0.1.0"
+description = "A local real-time transcription and translation overlay"
+authors = ["Lingua Overlay contributors"]
+edition = "2024"
+
+[lib]
+name = "lingua_overlay_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[example]]
+name = "whisper_smoke"
+path = "examples/whisper_smoke.rs"
+required-features = ["whisper-cuda"]
+
+[features]
+default = []
+whisper-cpu = ["dep:whisper-rs"]
+whisper-metal = ["dep:whisper-rs", "whisper-rs/metal"]
+whisper-cuda = ["dep:whisper-rs", "whisper-rs/cuda"]
+
+[build-dependencies]
+tauri-build = { version = "2.6.3", features = [] }
+
+[dependencies]
+cpal = "0.17"
+hound = "3.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.37"
+tauri = { version = "2.11.5", features = ["macos-private-api", "tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-window-state = "2"
+tokio = { version = "1", features = ["time"] }
+whisper-rs = { version = "0.16", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile = "3"
