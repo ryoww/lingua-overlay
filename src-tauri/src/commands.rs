@@ -153,11 +153,74 @@ pub fn apply_settings_inner(
         return Err(CommandError::new("persistence_failed", error));
     }
 
-    state.runtime.replace_settings(settings);
-    *state.prepared.lock().unwrap() = Some(prepared);
+    let status_after_apply = state
+        .runtime
+        .set_settings_preserving_phase(settings.clone());
+    let warmup_generation = status_after_apply.generation_id;
+    *state.prepared.lock().unwrap() = Some(prepared.clone());
     let snapshot = state.snapshot();
     publish_all(app, &snapshot);
+
+    // Warm up model weights on the target device in the background so the
+    // first transcribe/translate call does not pay the model-load cost.
+    // Runtime phase stays Loading until warmup completes.
+    spawn_warmup(
+        app.clone(),
+        state.runtime.clone(),
+        prepared,
+        warmup_generation,
+    );
+
     Ok(snapshot)
+}
+
+fn spawn_warmup(
+    app: AppHandle,
+    runtime: Arc<RuntimeController>,
+    prepared: PreparedEngines,
+    generation: u64,
+) {
+    std::thread::spawn(move || {
+        let warmup_error = warmup_engines(prepared);
+        // If a newer apply_settings started (generation changed), the newer
+        // warmup thread is responsible for finalizing runtime state — do not
+        // clobber it from this stale thread.
+        if runtime.status().generation_id != generation {
+            return;
+        }
+        let status = match warmup_error {
+            Some(message) => runtime.fail_loading(message),
+            None => runtime.finish_loading(generation),
+        };
+        let _ = app.emit(EVENT_RUNTIME_STATUS, &status);
+    });
+}
+
+fn warmup_engines(prepared: PreparedEngines) -> Option<String> {
+    let speech = prepared.speech.clone();
+    let translation = prepared.translation.clone();
+    let speech_thread = std::thread::spawn(move || speech.warmup());
+    let translation_thread =
+        translation.map(|translation| std::thread::spawn(move || translation.warmup()));
+
+    let speech_result = speech_thread
+        .join()
+        .unwrap_or_else(|_| Err("STT warmup threadが異常終了しました".into()));
+    let translation_result = translation_thread
+        .map(|thread| {
+            thread
+                .join()
+                .unwrap_or_else(|_| Err("翻訳 warmup threadが異常終了しました".into()))
+        })
+        .unwrap_or(Ok(()));
+    speech_result
+        .err()
+        .map(|error| format!("STT warmup失敗: {error}"))
+        .or_else(|| {
+            translation_result
+                .err()
+                .map(|error| format!("翻訳 warmup失敗: {error}"))
+        })
 }
 
 #[tauri::command]
@@ -354,4 +417,74 @@ fn publish_all(app: &AppHandle, snapshot: &AppSnapshot) {
     let _ = app.emit(EVENT_RUNTIME_STATUS, &snapshot.runtime);
     let _ = app.emit(EVENT_SUBTITLE_UPDATE, &snapshot.subtitle);
     let _ = app.emit(EVENT_APP_SNAPSHOT, snapshot);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{DetectedLanguage, SpeechBackend, TranslationBackend};
+    use crate::runtime::{SpeechEngine, TranscriptOutput, TranslationEngine};
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    struct WarmupSpeech {
+        barrier: Arc<Barrier>,
+    }
+
+    impl SpeechEngine for WarmupSpeech {
+        fn backend(&self) -> SpeechBackend {
+            SpeechBackend::Mock
+        }
+
+        fn transcribe(
+            &self,
+            _audio: &[f32],
+            _hint: Option<&str>,
+        ) -> Result<TranscriptOutput, String> {
+            Ok(TranscriptOutput {
+                text: String::new(),
+                language: DetectedLanguage::Unknown,
+            })
+        }
+
+        fn warmup(&self) -> Result<(), String> {
+            self.barrier.wait();
+            Ok(())
+        }
+    }
+
+    struct WarmupTranslation {
+        barrier: Arc<Barrier>,
+    }
+
+    impl TranslationEngine for WarmupTranslation {
+        fn backend(&self) -> TranslationBackend {
+            TranslationBackend::Mock
+        }
+
+        fn translate(&self, _text: &str, _source: &DetectedLanguage) -> Result<String, String> {
+            Ok(String::new())
+        }
+
+        fn warmup(&self) -> Result<(), String> {
+            self.barrier.wait();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn warmup_runs_speech_and_translation_concurrently() {
+        let barrier = Arc::new(Barrier::new(2));
+        let prepared = PreparedEngines {
+            settings: AppSettings::default(),
+            speech: Arc::new(WarmupSpeech {
+                barrier: barrier.clone(),
+            }),
+            translation: Some(Arc::new(WarmupTranslation { barrier })),
+        };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || sender.send(warmup_engines(prepared)).unwrap());
+
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), None);
+    }
 }

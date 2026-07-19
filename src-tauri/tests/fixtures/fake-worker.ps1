@@ -6,7 +6,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
   }
   $request = $line | ConvertFrom-Json
   if ($request.method -eq "slow") {
-    Start-Sleep -Milliseconds 5000
+    Start-Sleep -Milliseconds 15000
   }
   if ($request.method -eq "exit") {
     exit 9

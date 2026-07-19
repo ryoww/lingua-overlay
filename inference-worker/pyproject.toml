@@ -31,6 +31,7 @@ lingua-inference-worker = "lingua_inference_worker.cli:main"
 [dependency-groups]
 model-prep = [
   "ctranslate2>=4.8.1,<4.9",
+  "huggingface-hub>=0.34,<1",
   "optimum-intel[openvino]>=2.0,<2.1",
   "protobuf>=5,<7",
   "sentencepiece>=0.2.1,<0.3",

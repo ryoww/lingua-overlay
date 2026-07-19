@@ -20,6 +20,7 @@ import {
   SPEECH_MODELS,
   TRANSLATION_MODELS,
 } from "./domain";
+import { probeEdgeTranslator, type EdgeTranslatorProbe } from "./edge-translator";
 import { getTransport } from "./transport";
 
 type AppView = "settings" | "overlay";
@@ -30,7 +31,8 @@ const labels = {
   presets: {
     auto: "デモ（モデル不要・モック）",
     m1_balanced: "M1 Air・バランス",
-    intel_npu_balanced: "Intel NPU・バランス",
+    intel_npu_balanced: "Intel NPU・バランス（推奨）",
+    intel_gpu_balanced: "Intel iGPU・バランス（⚠ driver依存でBSOD例あり）",
     rtx_quality: "RTX・高精度",
     custom: "カスタム",
   } satisfies Record<PresetId, string>,
@@ -70,6 +72,7 @@ const labels = {
   } satisfies Record<string, string>,
   translationModel: {
     "nllb-200-distilled-600m": "NLLB-200 distilled 600M",
+    "quickmt-ja-en": "QuickMT 日↔英（高速）",
   } satisfies Record<string, string>,
 };
 
@@ -80,6 +83,13 @@ function getView(search: string): AppView {
 function formatMemory(megabytes: number | null) {
   if (megabytes === null) return "共有メモリ";
   return `${(megabytes / 1024).toFixed(1)} GB`;
+}
+
+function formatEdgeTranslatorProbe(probe: EdgeTranslatorProbe | null) {
+  if (probe === null) return "確認中";
+  if (probe.status === "unsupported") return "未対応";
+  if (probe.status === "error") return "確認失敗";
+  return `日→英 ${probe.japaneseToEnglish} / 英→日 ${probe.englishToJapanese}`;
 }
 
 function replaceSettings<T extends Exclude<keyof AppSettings, "preset">>(
@@ -325,6 +335,7 @@ function SettingsView() {
   const [notice, setNotice] = useState<string>("");
   const [commandError, setCommandError] = useState<ParsedCommandError | null>(null);
   const [busy, setBusy] = useState(false);
+  const [edgeTranslatorProbe, setEdgeTranslatorProbe] = useState<EdgeTranslatorProbe | null>(null);
 
   function setDirty(dirty: boolean) {
     dirtyRef.current = dirty;
@@ -361,6 +372,16 @@ function SettingsView() {
     return () => {
       cancelled = true;
       unlisteners.forEach((unlisten) => unlisten());
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void probeEdgeTranslator().then((result) => {
+      if (!cancelled) setEdgeTranslatorProbe(result);
+    });
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -584,6 +605,7 @@ function SettingsView() {
           <div className="section-heading"><div><span className="section-kicker">DIAGNOSTICS</span><h2 id="diagnostics-heading">診断</h2></div><span className="runtime-pill"><StatusDot phase={runtime.phase} />{runtime.error ?? (runtime.isRunning ? "実行中" : "正常")}</span></div>
           <div className="metrics-grid">
             <Metric label="STT RTF" value={runtime.sttRtf?.toFixed(2) ?? benchmark?.sttRtf.toFixed(2) ?? "—"} tone="good" />
+            <Metric label="Edge 翻訳 API" value={formatEdgeTranslatorProbe(edgeTranslatorProbe)} />
             <Metric label="翻訳時間" value={runtime.translationMs !== null ? `${runtime.translationMs} ms` : benchmark ? `${benchmark.translationMs} ms` : "—"} />
             <Metric label="推定総遅延" value={benchmark ? `${(benchmark.totalMs / 1000).toFixed(1)} 秒` : "未計測"} />
             <Metric label="処理キュー" value={`${runtime.queueDepth} 件`} tone="good" />

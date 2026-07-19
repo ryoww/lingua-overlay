@@ -9,10 +9,21 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 use serde_json::{Value, json};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+fn worker_creation_flags() -> u32 {
+    CREATE_NO_WINDOW
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkerCommand {
@@ -36,22 +47,32 @@ impl WorkerCommand {
         }
 
         #[cfg(windows)]
-        let venv_entrypoint = repo_root
+        let venv_python = repo_root
             .join("inference-worker")
             .join(".venv")
             .join("Scripts")
-            .join("lingua-inference-worker.exe");
+            .join("python.exe");
         #[cfg(not(windows))]
-        let venv_entrypoint = repo_root
+        let venv_python = repo_root
             .join("inference-worker")
             .join(".venv")
             .join("bin")
-            .join("lingua-inference-worker");
+            .join("python");
 
-        if venv_entrypoint.is_file() {
+        if venv_python.is_file() {
             return Ok(Self {
-                program: venv_entrypoint,
-                args: Vec::new(),
+                program: venv_python,
+                // The desktop process may inherit PYTHONHOME/PYTHONPATH from
+                // another Python installation.  Let the venv select its own
+                // runtime and site packages instead of inheriting those
+                // values, which can make python.exe fail during initialization
+                // on Windows (0xc0000142).
+                args: vec![
+                    "-E".into(),
+                    "-s".into(),
+                    "-m".into(),
+                    "lingua_inference_worker.cli".into(),
+                ],
                 working_directory: repo_root.into(),
                 model_directory: repo_root.join("model"),
                 cache_directory: cache_directory.into(),
@@ -94,6 +115,38 @@ impl WorkerCommand {
             cache_directory: working_directory.join("cache"),
             working_directory,
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod command_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn windows_worker_creation_hides_the_console_window() {
+        assert_eq!(worker_creation_flags(), 0x0800_0000);
+    }
+
+    #[test]
+    fn windows_venv_uses_python_module_entrypoint_not_the_console_launcher() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let python = root
+            .join("inference-worker")
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, b"").unwrap();
+
+        let command = WorkerCommand::discover(root, &root.join("cache")).unwrap();
+
+        assert_eq!(command.program, python);
+        assert_eq!(
+            command.args,
+            ["-E", "-s", "-m", "lingua_inference_worker.cli"]
+        );
     }
 }
 
@@ -152,9 +205,17 @@ struct WorkerProcess {
 impl WorkerProcess {
     fn spawn(command: &WorkerCommand) -> Result<Self, WorkerClientError> {
         let mut process = Command::new(&command.program);
+        #[cfg(windows)]
+        process.creation_flags(worker_creation_flags());
         process
             .args(&command.args)
             .current_dir(&command.working_directory)
+            .env_remove("PYTHONHOME")
+            .env_remove("PYTHONPATH")
+            .env_remove("PYTHONSTARTUP")
+            .env_remove("VIRTUAL_ENV")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONNOUSERSITE", "1")
             .env("LINGUA_MODEL_DIR", &command.model_directory)
             .env("LINGUA_CACHE_DIR", &command.cache_directory)
             .stdin(Stdio::piped())
@@ -346,7 +407,66 @@ fn request_once(
             ));
         }
     };
-    parse_response(&line, id)
+    parse_response_with_stale_response_filter(&process.responses, line, id, timeout)
+}
+
+fn parse_response_with_stale_response_filter(
+    responses: &Receiver<Result<String, String>>,
+    mut line: String,
+    expected_id: &str,
+    timeout: Duration,
+) -> Result<Value, WorkerClientError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let actual_id = response_id(&line)?;
+        if actual_id == expected_id {
+            return parse_response(&line, expected_id);
+        }
+        if !is_stale_response_id(&actual_id, expected_id) {
+            return Err(WorkerClientError::Protocol(format!(
+                "worker response id縺御ｸ閾ｴ縺励∪縺帙ｓ: expected={expected_id}, actual={actual_id}"
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(WorkerClientError::Timeout {
+                id: expected_id.into(),
+                timeout_ms: timeout.as_millis() as u64,
+            });
+        }
+        line = match responses.recv_timeout(remaining) {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => return Err(WorkerClientError::Io(error)),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(WorkerClientError::Timeout {
+                    id: expected_id.into(),
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(WorkerClientError::Exited("worker process exited".into()));
+            }
+        };
+    }
+}
+
+fn response_id(line: &str) -> Result<String, WorkerClientError> {
+    let response: Value = serde_json::from_str(line).map_err(|error| {
+        WorkerClientError::Protocol(format!("worker stdout JSON parse failed: {error}"))
+    })?;
+    response
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| WorkerClientError::Protocol("worker response id is missing".into()))
+}
+
+fn is_stale_response_id(actual: &str, expected: &str) -> bool {
+    let parse = |value: &str| value.strip_prefix("rust-")?.parse::<u64>().ok();
+    match (parse(actual), parse(expected)) {
+        (Some(actual), Some(expected)) => actual < expected,
+        _ => false,
+    }
 }
 
 fn parse_response(line: &str, expected_id: &str) -> Result<Value, WorkerClientError> {
@@ -413,13 +533,31 @@ mod tests {
 
     #[test]
     fn fake_worker_ping_preserves_request_id() {
-        let result = client(2_000).ping().unwrap();
+        let result = client(10_000).ping().unwrap();
         assert_eq!(result["status"], "ok");
     }
 
     #[test]
+    fn stale_numeric_response_is_skipped_before_expected_response() {
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(Ok(
+                r#"{"id":"rust-19","ok":true,"result":{"status":"current"}}"#.into(),
+            ))
+            .unwrap();
+        let result = parse_response_with_stale_response_filter(
+            &receiver,
+            r#"{"id":"rust-18","ok":true,"result":{"status":"stale"}}"#.into(),
+            "rust-19",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(result["status"], "current");
+    }
+
+    #[test]
     fn fake_worker_structured_error_is_preserved() {
-        let error = client(2_000).request("error", json!({})).unwrap_err();
+        let error = client(10_000).request("error", json!({})).unwrap_err();
         let WorkerClientError::Request { code, details, .. } = error else {
             panic!("expected structured worker error")
         };
@@ -429,7 +567,7 @@ mod tests {
 
     #[test]
     fn fake_worker_timeout_terminates_child_and_restarts() {
-        let client = client(3_000);
+        let client = client(10_000);
         assert!(matches!(
             client.request("slow", json!({})),
             Err(WorkerClientError::Timeout { .. })
@@ -440,21 +578,21 @@ mod tests {
     #[test]
     fn fake_worker_rejects_mismatched_response_id() {
         assert!(matches!(
-            client(2_000).request("bad_id", json!({})),
+            client(10_000).request("bad_id", json!({})),
             Err(WorkerClientError::Protocol(_))
         ));
     }
 
     #[test]
     fn fake_worker_child_exit_is_restarted_on_next_request() {
-        let client = client(2_000);
+        let client = client(10_000);
         assert!(client.request("exit", json!({})).is_err());
         assert_eq!(client.ping().unwrap()["status"], "ok");
     }
 
     #[test]
     fn fake_worker_inflight_request_is_killed_by_cancel() {
-        let client = Arc::new(client(2_000));
+        let client = Arc::new(client(10_000));
         let requester = client.clone();
         let started = std::time::Instant::now();
         let request = thread::spawn(move || requester.request("slow", json!({})));

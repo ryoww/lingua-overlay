@@ -20,7 +20,7 @@ Lingua Overlayは、ローカルSTTと機械翻訳を透明オーバーレイへ
   - `src/transport.ts`はTauriが無い環境（vitest / vite dev）向けにモックtransportを返し、実行時は`@tauri-apps/api`のIPCへ差し替わる。
 - **Rustコア (Tauri 2)** — `src-tauri/src/`
   - `lib.rs`: エントリ、tray、グローバルショートカット、windowセットアップ。
-  - `commands.rs`: Tauri commands（`get_app_snapshot` / `apply_settings` / `start_session` / `stop_session` / `set_overlay_state` / `run_benchmark` / `inject_demo_subtitle`）。
+  - `commands.rs`: Tauri commands（`get_app_snapshot` / `save_settings` / `apply_settings` / `start_session` / `stop_session` / `set_overlay_state` / `run_benchmark` / `inject_demo_subtitle`）。`save_settings`は検証と保存のみ、`apply_settings`はさらにengine準備・session停止・runtime差し替えまで行う。
   - `runtime.rs`: 世代番号付きの実行状態、`SpeechEngine` / `TranslationEngine` trait、イベント名（`runtime-status` / `subtitle-update` / `app-snapshot`）。
   - `engines.rs`: 設定からSTT/翻訳エンジンの実体を作る。`whisper-*` featureが有効ならdirect engine、それ以外はworker engine（Pythonサブプロセス）。
   - `worker_client.rs`: Pythonワーカーへの JSON Lines クライアント。
@@ -110,6 +110,10 @@ scripts\build-windows-exe.ps1 -Features whisper-cuda -CudaPath "C:\Program Files
 - Rust側のテストはfeatureゲートの無い範囲だけカバーする。実推論のスモークは`examples/whisper_smoke.rs`（要CUDA feature + モデル）。
 - Python workerのテストは`translation`/`openvino`/`cuda` extraが無い状態でも通るよう、基本環境ではモックとprotocolのみ検証する。
 - 実バックエンドは対象ハードウェア + モデルを揃えた端末で個別に確認する（`docs/status.md`の「未検証の実機条件」を参照）。
+
+## 既知の改善候補
+
+未着手だが把握している技術的改善点（CI整備、エンジン準備キャッシュ粒度、言語対応表の一元化、一時WAV掃除など）は[`docs/improvements.md`](docs/improvements.md)にまとまっている。着手前に該当項目を確認する。
 
 ## 破壊的操作
 

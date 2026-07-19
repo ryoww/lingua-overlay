@@ -74,6 +74,54 @@ def prepare_nllb(args: argparse.Namespace) -> None:
     run_command(command, dry_run=args.dry_run)
 
 
+def prepare_opus_mt(args: argparse.Namespace) -> None:
+    """Prepare the Japanese↔English OPUS-MT pair for the low-latency mode."""
+    output = args.output or configured_directory("LINGUA_MODEL_DIR", "model") / "opus-mt-ja-en-ct2"
+    output = output.resolve()
+    ensure_output(output, args.force, dry_run=args.dry_run)
+    if not args.dry_run:
+        output.mkdir(parents=True, exist_ok=True)
+
+    for source, direction in (
+        ("Helsinki-NLP/opus-mt-ja-en", "ja-en"),
+        ("Helsinki-NLP/opus-mt-en-jap", "en-ja"),
+    ):
+        command = [
+            command_path("ct2-transformers-converter") if not args.dry_run else "ct2-transformers-converter",
+            "--model",
+            source,
+            "--output_dir",
+            str(output / direction),
+            "--quantization",
+            args.quantization,
+            "--copy_files",
+            "source.spm",
+            "target.spm",
+            "vocab.json",
+            "tokenizer_config.json",
+        ]
+        if args.force:
+            command.append("--force")
+        run_command(command, dry_run=args.dry_run)
+
+
+def prepare_quickmt(args: argparse.Namespace) -> None:
+    output = args.output or configured_directory("LINGUA_MODEL_DIR", "model") / "quickmt-ja-en-ct2"
+    output = output.resolve()
+    ensure_output(output, args.force, dry_run=args.dry_run)
+    if args.dry_run:
+        return
+    from huggingface_hub import snapshot_download
+
+    output.mkdir(parents=True, exist_ok=True)
+    for repository, direction in (("quickmt/quickmt-ja-en", "ja-en"), ("quickmt/quickmt-en-ja", "en-ja")):
+        snapshot_download(
+            repository,
+            local_dir=output / direction,
+            ignore_patterns=["eole-model/*", ".ipynb_checkpoints/*"],
+        )
+
+
 def prepare_openvino_whisper(args: argparse.Namespace) -> None:
     output = args.output or configured_directory("LINGUA_MODEL_DIR", "model") / "whisper-small-openvino"
     output = output.resolve()
@@ -113,6 +161,19 @@ def build_parser() -> argparse.ArgumentParser:
     nllb.add_argument("--force", action="store_true")
     nllb.add_argument("--dry-run", action="store_true")
     nllb.set_defaults(handler=prepare_nllb)
+
+    opus_mt = subparsers.add_parser("opus-mt", help="日英・英日のOPUS-MTをCTranslate2形式へ変換")
+    opus_mt.add_argument("--output", type=path_argument)
+    opus_mt.add_argument("--quantization", choices=["int8", "float16", "float32"], default="int8")
+    opus_mt.add_argument("--force", action="store_true")
+    opus_mt.add_argument("--dry-run", action="store_true")
+    opus_mt.set_defaults(handler=prepare_opus_mt)
+
+    quickmt = subparsers.add_parser("quickmt", help="日英・英日のQuickMTをダウンロード")
+    quickmt.add_argument("--output", type=path_argument)
+    quickmt.add_argument("--force", action="store_true")
+    quickmt.add_argument("--dry-run", action="store_true")
+    quickmt.set_defaults(handler=prepare_quickmt)
 
     whisper = subparsers.add_parser("openvino-whisper", help="WhisperをOpenVINO IRへ変換")
     whisper.add_argument("--source", default="openai/whisper-small")

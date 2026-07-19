@@ -26,11 +26,20 @@ pub struct TranscriptOutput {
 pub trait SpeechEngine: Send + Sync {
     fn backend(&self) -> SpeechBackend;
     fn transcribe(&self, audio: &[f32], hint: Option<&str>) -> Result<TranscriptOutput, String>;
+    /// Pre-load model weights and any device-side compilation so the first
+    /// `transcribe` call is not billed for that cost. Default: no-op.
+    fn warmup(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub trait TranslationEngine: Send + Sync {
     fn backend(&self) -> TranslationBackend;
     fn translate(&self, text: &str, source: &DetectedLanguage) -> Result<String, String>;
+    /// Pre-load translation model weights. Default: no-op.
+    fn warmup(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -81,6 +90,7 @@ struct RuntimeData {
     settings: AppSettings,
     status: RuntimeStatus,
     subtitle: SubtitleState,
+    latest_utterance_id: u64,
 }
 
 #[derive(Debug)]
@@ -96,6 +106,7 @@ impl RuntimeController {
                 status: RuntimeStatus::idle(&settings, 0),
                 settings,
                 subtitle: SubtitleState::default(),
+                latest_utterance_id: 0,
             }),
             generation: AtomicU64::new(0),
         }
@@ -113,11 +124,29 @@ impl RuntimeController {
         self.data.lock().unwrap().subtitle.clone()
     }
 
-    pub fn replace_settings(&self, settings: AppSettings) -> RuntimeStatus {
-        let generation = self.cancel_generation();
+    /// Update settings while keeping the current phase (typically Loading).
+    /// Used by apply_settings when warmup is running in the background.
+    pub fn set_settings_preserving_phase(&self, settings: AppSettings) -> RuntimeStatus {
         let mut data = self.data.lock().unwrap();
         data.settings = settings;
-        data.status = RuntimeStatus::idle(&data.settings, generation);
+        data.status.active_speech_backend = data.settings.speech.backend;
+        data.status.active_translation_backend = data.settings.active_translation_backend();
+        data.status.clone()
+    }
+
+    /// Transition Loading -> Idle after warmup completes. If the phase was
+    /// changed by another action (e.g. start_session ran), leave it alone.
+    /// Also skip the transition if `expected_generation` no longer matches
+    /// the runtime's current generation — a newer warmup thread is already
+    /// responsible for finalizing.
+    pub fn finish_loading(&self, expected_generation: u64) -> RuntimeStatus {
+        let mut data = self.data.lock().unwrap();
+        if data.status.phase == RuntimePhase::Loading
+            && data.status.generation_id == expected_generation
+        {
+            let generation = data.status.generation_id;
+            data.status = RuntimeStatus::idle(&data.settings, generation);
+        }
         data.status.clone()
     }
 
@@ -131,6 +160,7 @@ impl RuntimeController {
         data.status.stt_rtf = None;
         data.status.translation_ms = None;
         data.status.queue_depth = 0;
+        data.latest_utterance_id = 0;
         data.status.clone()
     }
 
@@ -160,6 +190,7 @@ impl RuntimeController {
             generation_id: generation,
             ..SubtitleState::default()
         };
+        data.latest_utterance_id = 0;
         (generation, data.status.clone())
     }
 
@@ -190,6 +221,7 @@ impl RuntimeController {
     pub fn inject_subtitle(&self) -> SubtitleState {
         let generation = self.generation.load(Ordering::SeqCst);
         let mut data = self.data.lock().unwrap();
+        data.latest_utterance_id = data.latest_utterance_id.saturating_add(1);
         let sequence = data.subtitle.sequence.saturating_add(1);
         data.subtitle = SubtitleState {
             committed_source: "This is a manually injected demo subtitle.".into(),
@@ -229,37 +261,64 @@ impl RuntimeController {
         true
     }
 
-    pub fn publish_transcript<R: Runtime>(
+    pub fn publish_transcript_source<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         generation: u64,
+        utterance_id: u64,
         transcript: TranscriptOutput,
+        stt_rtf: f64,
+    ) -> bool {
+        let mut data = self.data.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != generation
+            || !data.status.is_running
+            || data.status.generation_id != generation
+        {
+            return false;
+        }
+        data.latest_utterance_id = utterance_id;
+        data.subtitle.sequence = data.subtitle.sequence.saturating_add(1);
+        data.subtitle = SubtitleState {
+            committed_source: transcript.text,
+            unstable_source: String::new(),
+            committed_translation: String::new(),
+            detected_language: transcript.language,
+            is_speaking: false,
+            generation_id: generation,
+            sequence: data.subtitle.sequence,
+        };
+        data.status.stt_rtf = Some(stt_rtf);
+        data.status.translation_ms = None;
+        let _ = app.emit(EVENT_SUBTITLE_UPDATE, &data.subtitle);
+        let _ = app.emit(EVENT_RUNTIME_STATUS, &data.status);
+        true
+    }
+
+    pub fn publish_translation<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        generation: u64,
+        utterance_id: u64,
         translation: String,
         stt_rtf: f64,
         translation_ms: u64,
     ) -> bool {
-        let sequence = self
-            .data
-            .lock()
-            .unwrap()
-            .subtitle
-            .sequence
-            .saturating_add(1);
-        self.publish_if_current(
-            app,
+        let mut data = self.data.lock().unwrap();
+        if !translation_is_current(
+            self.generation.load(Ordering::SeqCst),
+            &data,
             generation,
-            SubtitleState {
-                committed_source: transcript.text,
-                unstable_source: String::new(),
-                committed_translation: translation,
-                detected_language: transcript.language,
-                is_speaking: false,
-                generation_id: generation,
-                sequence,
-            },
-            stt_rtf,
-            translation_ms,
-        )
+            utterance_id,
+        ) {
+            return false;
+        }
+        data.subtitle.sequence = data.subtitle.sequence.saturating_add(1);
+        data.subtitle.committed_translation = translation;
+        data.status.stt_rtf = Some(stt_rtf);
+        data.status.translation_ms = Some(translation_ms);
+        let _ = app.emit(EVENT_SUBTITLE_UPDATE, &data.subtitle);
+        let _ = app.emit(EVENT_RUNTIME_STATUS, &data.status);
+        true
     }
 
     pub fn update_queue_depth<R: Runtime>(
@@ -311,6 +370,18 @@ impl RuntimeController {
     }
 }
 
+fn translation_is_current(
+    current_generation: u64,
+    data: &RuntimeData,
+    generation: u64,
+    utterance_id: u64,
+) -> bool {
+    current_generation == generation
+        && data.status.is_running
+        && data.status.generation_id == generation
+        && data.latest_utterance_id == utterance_id
+}
+
 pub fn spawn_mock_session<R: Runtime>(
     app: AppHandle<R>,
     controller: Arc<RuntimeController>,
@@ -355,10 +426,12 @@ pub fn spawn_mock_session<R: Runtime>(
                 let stt_rtf = stt_started.elapsed().as_secs_f64() / 0.01;
                 let translation_started = Instant::now();
                 let translated = match &translation {
-                    Some(engine) => match engine.translate(&transcript.text, &transcript.language) {
-                        Ok(text) => text,
-                        Err(_) => break 'session,
-                    },
+                    Some(engine) => {
+                        match engine.translate(&transcript.text, &transcript.language) {
+                            Ok(text) => text,
+                            Err(_) => break 'session,
+                        }
+                    }
                     None => String::new(),
                 };
                 let translation_ms = translation_started.elapsed().as_millis() as u64;
@@ -481,6 +554,26 @@ mod tests {
         controller.stop();
 
         assert!(!controller.is_generation_current(first));
+    }
+
+    #[test]
+    fn stale_translation_is_rejected_after_newer_utterance() {
+        let controller = RuntimeController::new(AppSettings::default());
+        let (generation, _) = controller.start();
+        let mut data = controller.data.lock().unwrap();
+        data.latest_utterance_id = 2;
+        assert!(translation_is_current(
+            controller.generation.load(Ordering::SeqCst),
+            &data,
+            generation,
+            2,
+        ));
+        assert!(!translation_is_current(
+            controller.generation.load(Ordering::SeqCst),
+            &data,
+            generation,
+            1,
+        ));
     }
 
     #[test]

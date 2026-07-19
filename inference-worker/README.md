@@ -53,7 +53,7 @@ requestは`{"id":...,"method":...,"params":{...}}`、responseは成功時に`{"i
 - `translate`: `mock`、`ctranslate2_cpu`、`ctranslate2_cuda`に対応します。sourceLanguage / targetLanguage は日本語（`jpn_Jpan`）と英語（`eng_Latn`）に加え、中国語（`zho_Hans` / `zho_Hant`）、韓国語（`kor_Hang`）、スペイン語、フランス語、ドイツ語などNLLB主要対応言語のISOコード（例: `zh`、`ko`、`fr`）を canonical な NLLB コードへ正規化します。
 - `transcribe`: `mock`、`openvino_cpu`、`openvino_gpu`、`openvino_npu`、`faster_whisper_cuda`に対応します。
 
-翻訳runtimeは現在NLLBのみです。OPUS-MT / Marianはworker側に未実装なので、frontendから選択しないでください。
+翻訳runtimeは高品質なNLLB-200 distilled 600Mと、日英・英日専用の低遅延QuickMTをサポートします。QuickMTは英語と日本語だけに対応し、ほかの言語を日本語へ翻訳する場合はNLLBを選択してください。
 
 `faster_whisper_cuda`の`device`は`cuda`、`cuda:0`、`cuda_0`形式に対応します。device indexはfaster-whisperへ独立した`device_index`として渡します。
 
@@ -62,6 +62,9 @@ requestは`{"id":...,"method":...,"params":{...}}`、responseは成功時に`{"i
 ```text
 model/
 ├─ nllb-200-distilled-600M-ct2/
+├─ quickmt-ja-en-ct2/
+│  ├─ ja-en/
+│  └─ en-ja/
 ├─ whisper-small-openvino/
 └─ whisper-small-ct2/
 ```
@@ -80,6 +83,7 @@ uv run --no-sync python scripts/prepare_models.py nllb --dry-run
 
 # 明示的にダウンロード・変換
 uv run --no-sync python scripts/prepare_models.py nllb --quantization int8
+uv run --no-sync python scripts/prepare_models.py quickmt
 ```
 
 出力先が空でない場合は停止します。置き換えるときだけ`--force`を指定してください。

@@ -11,6 +11,7 @@ from unittest.mock import patch
 from lingua_inference_worker.backends import BackendManager
 from lingua_inference_worker.errors import WorkerError
 from lingua_inference_worker.languages import normalize_language, optional_whisper_language
+from lingua_inference_worker.paths import cache_directory
 from lingua_inference_worker.wav_audio import read_normalized_samples, validate_wav
 from lingua_inference_worker.worker import InferenceWorker
 
@@ -94,6 +95,51 @@ class WorkerTests(unittest.TestCase):
             )
         self.assertEqual(result["text"], "[mock transcription]")
         self.assertEqual(result["language"], "en")
+
+    def test_warmup_skips_mock_backends(self) -> None:
+        result = InferenceWorker().warmup(
+            {
+                "speech": {"backend": "mock", "modelPath": "unused", "device": "cpu"},
+                "translation": {"backend": "mock", "modelPath": "unused", "computeType": "auto"},
+            }
+        )
+        self.assertEqual(result["speech"]["status"], "skipped")
+        self.assertEqual(result["translation"]["status"], "skipped")
+
+    def test_warmup_rejects_unknown_params(self) -> None:
+        with self.assertRaises(WorkerError):
+            InferenceWorker().warmup({"unknown_key": {}})
+
+    def test_warmup_runs_real_speech_and_translation_paths(self) -> None:
+        manager = BackendManager()
+        with (
+            patch.object(manager, "preload_openvino_pipeline", return_value=True),
+            patch.object(manager, "warmup_openvino_pipeline") as speech_warmup,
+            patch.object(manager, "preload_ctranslate2_translator", return_value=True),
+            patch.object(manager, "translate_ctranslate2", return_value="warmed") as translation_warmup,
+        ):
+            result = InferenceWorker(manager).warmup(
+                {
+                    "speech": {
+                        "backend": "openvino_npu",
+                        "modelPath": "unused",
+                        "device": "NPU",
+                        "computeType": "int8",
+                        "beamSize": 1,
+                    },
+                    "translation": {
+                        "backend": "ctranslate2_cpu",
+                        "modelPath": "unused",
+                        "computeType": "int8",
+                        "beamSize": 1,
+                        "sourceLanguages": ["jpn_Jpan", "eng_Latn"],
+                    },
+                }
+            )
+        speech_warmup.assert_called_once()
+        self.assertEqual(translation_warmup.call_count, 2)
+        self.assertEqual(result["speech"]["inference"], "warmed")
+        self.assertEqual(result["translation"]["inference"], "warmed")
 
     def test_missing_optional_module_is_backend_unavailable(self) -> None:
         manager = BackendManager()
@@ -200,6 +246,70 @@ class OpenVinoAudioTests(unittest.TestCase):
 
 
 class NllbContractTests(unittest.TestCase):
+    def test_cpu_translation_uses_low_latency_thread_profile(self) -> None:
+        created: list[dict[str, object]] = []
+
+        class FakeTranslator:
+            def __init__(self, model_path: str, **kwargs: object) -> None:
+                created.append({"modelPath": model_path, **kwargs})
+
+        manager = BackendManager()
+        fake_ctranslate2 = SimpleNamespace(Translator=FakeTranslator)
+
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "model"
+            model.mkdir()
+            with patch.object(manager, "_import_optional", return_value=fake_ctranslate2):
+                manager.preload_ctranslate2_translator(
+                    backend="ctranslate2_cpu",
+                    model_path=model,
+                    compute_type="int8",
+                )
+
+        self.assertEqual(
+            created,
+            [
+                {
+                    "modelPath": str(model),
+                    "device": "cpu",
+                    "compute_type": "int8",
+                    "inter_threads": 1,
+                    "intra_threads": 4,
+                }
+            ],
+        )
+
+    def test_cuda_translation_does_not_receive_cpu_thread_options(self) -> None:
+        created: list[dict[str, object]] = []
+
+        class FakeTranslator:
+            def __init__(self, model_path: str, **kwargs: object) -> None:
+                created.append({"modelPath": model_path, **kwargs})
+
+        manager = BackendManager()
+        fake_ctranslate2 = SimpleNamespace(Translator=FakeTranslator)
+
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "model"
+            model.mkdir()
+            with patch.object(manager, "_import_optional", return_value=fake_ctranslate2):
+                manager.preload_ctranslate2_translator(
+                    backend="ctranslate2_cuda",
+                    model_path=model,
+                    compute_type="int8_float16",
+                )
+
+        self.assertEqual(
+            created,
+            [
+                {
+                    "modelPath": str(model),
+                    "device": "cuda",
+                    "compute_type": "int8_float16",
+                }
+            ],
+        )
+
     def test_translation_uses_official_tokenization_and_target_prefix_shape(self) -> None:
         calls: dict[str, object] = {}
 
@@ -259,6 +369,126 @@ class NllbContractTests(unittest.TestCase):
         self.assertEqual(calls["source"], [["source-a", "source-b"]])
         self.assertEqual(calls["translateArgs"], {"target_prefix": [["jpn_Jpan"]], "beam_size": 1})
         self.assertEqual(calls["decodedTokens"], ["output", "</s>"])
+
+
+class OpusMtContractTests(unittest.TestCase):
+    def test_opus_mt_uses_the_direction_specific_model_without_a_target_prefix(self) -> None:
+        calls: dict[str, object] = {}
+
+        class FakeTokenizer:
+            def encode(self, text: str) -> list[int]:
+                calls["encodedText"] = text
+                return [10, 11]
+
+            def convert_ids_to_tokens(self, values: list[int]) -> list[str]:
+                return ["source-a", "</s>"]
+
+            def convert_tokens_to_ids(self, values: list[str]) -> list[int]:
+                calls["decodedTokens"] = values
+                return [20, 2]
+
+            def decode(self, values: list[int], *, skip_special_tokens: bool) -> str:
+                calls["skipSpecialTokens"] = skip_special_tokens
+                return "Hello"
+
+        class FakeMarianTokenizer:
+            @staticmethod
+            def from_pretrained(model_path: str, **kwargs: object) -> FakeTokenizer:
+                calls["tokenizerPath"] = model_path
+                calls["tokenizerArgs"] = kwargs
+                return FakeTokenizer()
+
+        class FakeTranslator:
+            def translate_batch(self, source: object, **kwargs: object) -> list[object]:
+                calls["source"] = source
+                calls["translateArgs"] = kwargs
+                return [SimpleNamespace(hypotheses=[["output", "</s>"]])]
+
+        fake_ctranslate2 = SimpleNamespace(Translator=lambda *args, **kwargs: FakeTranslator())
+        fake_transformers = SimpleNamespace(MarianTokenizer=FakeMarianTokenizer)
+        modules = {
+            "ctranslate2": fake_ctranslate2,
+            "transformers": fake_transformers,
+            "sentencepiece": SimpleNamespace(),
+        }
+        manager = BackendManager()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "opus-mt-ja-en-ct2"
+            (root / "ja-en").mkdir(parents=True)
+            with patch.object(manager, "_import_optional", side_effect=lambda name, backend, extra: modules[name]):
+                translated = manager.translate_ctranslate2(
+                    text="こんにちは",
+                    source_language="jpn_Jpan",
+                    target_language="eng_Latn",
+                    backend="ctranslate2_cpu",
+                    model_path=root,
+                    compute_type="int8",
+                    beam_size=1,
+                    model="opus-mt-ja-en",
+                )
+
+        self.assertEqual(translated, "Hello")
+        self.assertEqual(calls["tokenizerPath"], str(root / "ja-en"))
+        self.assertEqual(calls["tokenizerArgs"], {"local_files_only": True, "cache_dir": str(cache_directory())})
+        self.assertEqual(calls["source"], [["source-a", "</s>"]])
+        self.assertEqual(calls["translateArgs"], {"beam_size": 1})
+        self.assertEqual(calls["decodedTokens"], ["output", "</s>"])
+
+
+class QuickMtContractTests(unittest.TestCase):
+    def test_quickmt_uses_direction_specific_sentencepiece_tokenizers_without_prefix(self) -> None:
+        calls: dict[str, object] = {}
+
+        class FakeSentencePieceProcessor:
+            def __init__(self, *, model_file: str) -> None:
+                calls.setdefault("tokenizerPaths", []).append(model_file)
+                self.model_file = model_file
+
+            def encode(self, text: str, *, out_type: type[str]) -> list[str]:
+                calls["encodedText"] = text
+                calls["outType"] = out_type
+                return ["source-a", "source-b"]
+
+            def decode(self, tokens: list[str]) -> str:
+                calls["decodedTokens"] = tokens
+                return "QuickMT訳文"
+
+        class FakeTranslator:
+            def translate_batch(self, source: object, **kwargs: object) -> list[object]:
+                calls["source"] = source
+                calls["translateArgs"] = kwargs
+                return [SimpleNamespace(hypotheses=[["output", "</s>"]])]
+
+        manager = BackendManager()
+        modules = {
+            "ctranslate2": SimpleNamespace(Translator=lambda *args, **kwargs: FakeTranslator()),
+            "sentencepiece": SimpleNamespace(SentencePieceProcessor=FakeSentencePieceProcessor),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "quickmt-ja-en-ct2"
+            (root / "ja-en").mkdir(parents=True)
+            with patch.object(manager, "_import_optional", side_effect=lambda name, backend, extra: modules[name]):
+                translated = manager.translate_ctranslate2(
+                    text="こんにちは",
+                    source_language="jpn_Jpan",
+                    target_language="eng_Latn",
+                    backend="ctranslate2_cpu",
+                    model_path=root,
+                    compute_type="int8",
+                    beam_size=1,
+                    model="quickmt-ja-en",
+                )
+
+        self.assertEqual(translated, "QuickMT訳文")
+        self.assertEqual(calls["source"], [["source-a", "source-b"]])
+        self.assertIs(calls["outType"], str)
+        self.assertEqual(calls["translateArgs"], {"beam_size": 1})
+        self.assertEqual(calls["decodedTokens"], ["output", "</s>"])
+        self.assertEqual(
+            calls["tokenizerPaths"],
+            [str(root / "ja-en" / "src.spm.model"), str(root / "ja-en" / "tgt.spm.model")],
+        )
 
 
 class FasterWhisperDeviceTests(unittest.TestCase):

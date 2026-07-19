@@ -7,6 +7,7 @@ use std::{
 
 use crate::domain::{
     AppSettings, AudioSource, CapabilityMatrix, SpeechBackend, TranslationBackend, ValidationIssue,
+    is_supported_translation_model,
 };
 
 #[derive(Debug, Clone)]
@@ -32,8 +33,10 @@ impl ConfigStore {
         }
         let bytes = fs::read(&self.path)
             .map_err(|error| format!("設定ファイルを読み込めませんでした: {error}"))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|error| format!("設定ファイルを解析できませんでした: {error}"))
+        let mut settings: AppSettings = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("設定ファイルを解析できませんでした: {error}"))?;
+        migrate_unsupported_translation_model(&mut settings);
+        Ok(settings)
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<(), String> {
@@ -73,6 +76,13 @@ impl ConfigStore {
             let _ = fs::remove_file(&temp_path);
         }
         write_result
+    }
+}
+
+fn migrate_unsupported_translation_model(settings: &mut AppSettings) {
+    if !is_supported_translation_model(&settings.translation.model) {
+        settings.translation.model = "nllb-200-distilled-600m".into();
+        settings.translation.model_path = "./model/nllb-200-distilled-600M-ct2".into();
     }
 }
 
@@ -131,6 +141,13 @@ pub fn validate_settings(
                 &mut issues,
                 "translation.model",
                 "翻訳モデル名は空にできません",
+            );
+        }
+        if !is_supported_translation_model(&settings.translation.model) {
+            issue(
+                &mut issues,
+                "translation.model",
+                "選択した翻訳モデルは対応していません",
             );
         }
         if settings.translation.model_path.trim().is_empty() {
@@ -482,6 +499,21 @@ mod tests {
         assert!(issues.is_empty());
         assert!(settings.speech.model_path.starts_with("./model/"));
         assert!(settings.translation.model_path.starts_with("./model/"));
+    }
+
+    #[test]
+    fn old_opus_mt_setting_is_migrated_to_nllb() {
+        let mut settings = AppSettings::default();
+        settings.translation.model = "opus-mt-ja-en".into();
+        settings.translation.model_path = "./model/opus-mt-ja-en-ct2".into();
+
+        migrate_unsupported_translation_model(&mut settings);
+
+        assert_eq!(settings.translation.model, "nllb-200-distilled-600m");
+        assert_eq!(
+            settings.translation.model_path,
+            "./model/nllb-200-distilled-600M-ct2"
+        );
     }
 
     #[test]

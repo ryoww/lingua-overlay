@@ -87,7 +87,7 @@ uv sync --locked --extra translation --extra openvino
 
 後からextraを省略した`uv sync`を実行すると、OpenVINOや翻訳用の任意依存が環境から外れる場合があります。
 
-## NLLBモデル
+## 翻訳モデル
 
 NLLB-200 distilled 600MをCTranslate2のINT8形式へ変換します。
 モデルはリポジトリ直下の`model/nllb-200-distilled-600M-ct2/`へ保存されます。
@@ -103,20 +103,30 @@ uv sync --locked --extra translation --extra openvino
 変換後はIntel NPU用runtimeへ必ず戻します。
 出力先が空でない場合は変換が停止するため、既存モデルを残すか置き換えるかを確認してから再実行します。
 
+日英・英日のみでよければ、CTranslate2 INT8形式で配布されるQuickMTを選べます。変換は不要です。
+
+```powershell
+uv sync --locked --group model-prep
+uv run --no-sync python scripts/prepare_models.py quickmt
+uv sync --locked --extra translation --extra openvino
+```
+
+QuickMTは`model/quickmt-ja-en-ct2/ja-en/`と`model/quickmt-ja-en-ct2/en-ja/`へ保存されます。中国語・韓国語なども日本語へ翻訳する必要がある場合はNLLBを使ってください。
+
 ## OpenVINO Whisperモデル
 
 OpenVINOのNPU向けガイドで検証されている変換依存関係は、通常ランタイムから隔離して使います。
-`transformers==4.51.3`は変換時だけ必要であり、常駐ワーカーの環境へ導入しません。
+NPU 用の `pipeline_static.cpp` が期待するグラフパターンを出せるバージョン組み合わせを固定します。古い `optimum-intel==1.25.2`+`transformers==4.51.3` は NPU 実行時に `invalid unordered_map<K, T> key` が出て使えません。
 
 `inference-worker`ディレクトリから次のコマンドを実行します。
 
 ```powershell
+$env:PYTHONIOENCODING = "utf-8"   # 変換末尾の rich progress が cp932 で落ちるのを避ける
 uvx --isolated `
-  --python 3.13 `
-  --from "optimum-intel[openvino]==1.25.2" `
-  --with "transformers==4.51.3" `
-  --with "nncf==2.18.0" `
-  --with "onnx==1.18.0" `
+  --python 3.12 `
+  --from "optimum-intel[openvino]==2.0.0" `
+  --with "transformers==5.0.0" `
+  --with "torch>=2.7,<3" `
   --with "openvino==2026.2.1" `
   --with "openvino-tokenizers==2026.2.1" `
   --with "openvino-genai==2026.2.1" `
@@ -128,6 +138,7 @@ uvx --isolated `
 
 このコマンドは一時的な隔離環境で変換を行い、通常ランタイムの`transformers`や`optimum-intel`を変更しません。
 `openai/whisper-small`にはリモートコードの許可が不要なので、`--trust-remote-code`は指定しません。
+Python 3.12 を使うのは `torch==2.5.x`(古版) のためではなく、`torch>=2.7` の Windows wheel が Python 3.13 で不足するため。
 出力先には、存在しないディレクトリまたは空のディレクトリを指定します。
 
 変換後の配置は次のようになります。
@@ -135,6 +146,9 @@ uvx --isolated `
 ```text
 model/
 ├─ nllb-200-distilled-600M-ct2/
+├─ quickmt-ja-en-ct2/
+│  ├─ ja-en/
+│  └─ en-ja/
 └─ whisper-small-openvino/
 ```
 

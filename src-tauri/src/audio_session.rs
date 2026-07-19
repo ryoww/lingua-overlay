@@ -1,8 +1,9 @@
 use std::{
+    collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -24,7 +25,127 @@ pub struct AudioSession {
     stream: Option<Stream>,
     stop: Arc<AtomicBool>,
     processor: Option<JoinHandle<()>>,
-    inference: Option<JoinHandle<()>>,
+    speech_inference: Option<JoinHandle<()>>,
+    translation_inference: Option<JoinHandle<()>>,
+}
+
+const INFERENCE_QUEUE_CAPACITY: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QueuePushResult {
+    len: usize,
+    dropped: usize,
+}
+
+#[derive(Debug)]
+struct LatestQueueState<T> {
+    items: VecDeque<T>,
+}
+
+struct LatestQueueInner<T> {
+    state: Mutex<LatestQueueState<T>>,
+    available: Condvar,
+    capacity: usize,
+}
+
+#[derive(Clone)]
+struct LatestQueueSender<T> {
+    inner: Arc<LatestQueueInner<T>>,
+}
+
+struct LatestQueueReceiver<T> {
+    inner: Arc<LatestQueueInner<T>>,
+}
+
+fn latest_queue<T>(capacity: usize) -> (LatestQueueSender<T>, LatestQueueReceiver<T>) {
+    assert!(capacity > 0, "latest queue capacity must be positive");
+    let inner = Arc::new(LatestQueueInner {
+        state: Mutex::new(LatestQueueState {
+            items: VecDeque::with_capacity(capacity),
+        }),
+        available: Condvar::new(),
+        capacity,
+    });
+    (
+        LatestQueueSender {
+            inner: inner.clone(),
+        },
+        LatestQueueReceiver { inner },
+    )
+}
+
+impl<T> LatestQueueSender<T> {
+    fn push_latest(&self, item: T) -> QueuePushResult {
+        let mut state = self.inner.state.lock().unwrap();
+        let dropped = if state.items.len() >= self.inner.capacity {
+            state.items.pop_front();
+            1
+        } else {
+            0
+        };
+        state.items.push_back(item);
+        let result = QueuePushResult {
+            len: state.items.len(),
+            dropped,
+        };
+        self.inner.available.notify_one();
+        result
+    }
+}
+
+impl<T> LatestQueueReceiver<T> {
+    fn recv_timeout(&self, timeout: Duration) -> Result<T, QueueReceiveError> {
+        let state = self.inner.state.lock().unwrap();
+        let (mut state, wait_result) = self
+            .inner
+            .available
+            .wait_timeout_while(state, timeout, |state| state.items.is_empty())
+            .unwrap();
+        if let Some(item) = state.items.pop_front() {
+            return Ok(item);
+        }
+        if wait_result.timed_out() {
+            Err(QueueReceiveError::Timeout)
+        } else {
+            Err(QueueReceiveError::Disconnected)
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.inner.state.lock().unwrap().items.len()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueReceiveError {
+    Timeout,
+    Disconnected,
+}
+
+#[derive(Debug, Default)]
+struct QueueDepth {
+    speech: AtomicUsize,
+    translation: AtomicUsize,
+}
+
+impl QueueDepth {
+    fn set_speech(&self, depth: usize) {
+        self.speech.store(depth, Ordering::SeqCst);
+    }
+
+    fn set_translation(&self, depth: usize) {
+        self.translation.store(depth, Ordering::SeqCst);
+    }
+
+    fn total(&self) -> usize {
+        self.speech.load(Ordering::SeqCst) + self.translation.load(Ordering::SeqCst)
+    }
+}
+
+struct TranslationJob {
+    utterance_id: u64,
+    transcript: crate::runtime::TranscriptOutput,
+    stt_rtf: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,8 +269,8 @@ impl AudioSession {
         }
         .map_err(|error| source_error(source, "stream構築", error))?;
 
-        let (utterance_sender, utterance_receiver) = mpsc::sync_channel::<Vec<f32>>(4);
-        let queue_depth = Arc::new(AtomicUsize::new(0));
+        let (utterance_sender, utterance_receiver) = latest_queue(INFERENCE_QUEUE_CAPACITY);
+        let queue_depth = Arc::new(QueueDepth::default());
         let processor = spawn_processor(
             app.clone(),
             controller.clone(),
@@ -161,16 +282,34 @@ impl AudioSession {
             queue_depth.clone(),
             stop.clone(),
         );
-        let inference = spawn_inference(
-            app,
-            controller,
+        let (translation_sender, translation_receiver) = translation
+            .as_ref()
+            .map(|_| latest_queue(INFERENCE_QUEUE_CAPACITY))
+            .unzip();
+        let speech_inference = spawn_speech_inference(
+            app.clone(),
+            controller.clone(),
             generation,
             utterance_receiver,
-            queue_depth,
+            translation_sender,
+            queue_depth.clone(),
             stop.clone(),
             speech,
-            translation,
         );
+        let translation_inference =
+            translation
+                .zip(translation_receiver)
+                .map(|(translation, receiver)| {
+                    spawn_translation_inference(
+                        app,
+                        controller,
+                        generation,
+                        receiver,
+                        queue_depth,
+                        stop.clone(),
+                        translation,
+                    )
+                });
         stream
             .play()
             .map_err(|error| source_error(source, "capture開始", error))?;
@@ -178,7 +317,8 @@ impl AudioSession {
             stream: Some(stream),
             stop,
             processor: Some(processor),
-            inference: Some(inference),
+            speech_inference: Some(speech_inference),
+            translation_inference,
         })
     }
 }
@@ -190,7 +330,10 @@ impl Drop for AudioSession {
         if let Some(processor) = self.processor.take() {
             let _ = processor.join();
         }
-        if let Some(inference) = self.inference.take() {
+        if let Some(inference) = self.speech_inference.take() {
+            let _ = inference.join();
+        }
+        if let Some(inference) = self.translation_inference.take() {
             let _ = inference.join();
         }
     }
@@ -286,8 +429,8 @@ fn spawn_processor<R: Runtime>(
     settings: &AppSettings,
     sample_rate: u32,
     receiver: Receiver<Vec<f32>>,
-    utterance_sender: SyncSender<Vec<f32>>,
-    queue_depth: Arc<AtomicUsize>,
+    utterance_sender: LatestQueueSender<Vec<f32>>,
+    queue_depth: Arc<QueueDepth>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     let vad_settings = settings.audio.vad.clone();
@@ -318,24 +461,18 @@ fn spawn_processor<R: Runtime>(
                         controller.publish_speaking(&app, generation, true);
                     }
                     controller.publish_speaking(&app, generation, false);
-                    let depth = reserve_queue_slot(&queue_depth);
-                    controller.update_queue_depth(&app, generation, depth);
-                    match utterance_sender.try_send(audio) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {
-                            let depth = release_queue_slot(&queue_depth);
-                            controller.update_queue_depth(&app, generation, depth);
-                            controller.report_error(
-                                &app,
-                                generation,
-                                "推論キューが満杯のため音声チャンクを破棄しました".into(),
-                            );
-                        }
-                        Err(TrySendError::Disconnected(_)) => {
-                            let depth = release_queue_slot(&queue_depth);
-                            controller.update_queue_depth(&app, generation, depth);
-                            return;
-                        }
+                    let pushed = utterance_sender.push_latest(audio);
+                    queue_depth.set_speech(pushed.len);
+                    controller.update_queue_depth(&app, generation, queue_depth.total());
+                    if pushed.dropped > 0 {
+                        controller.report_error(
+                            &app,
+                            generation,
+                            format!(
+                                "処理速度を超えたため古い発話を{}件破棄しました",
+                                pushed.dropped
+                            ),
+                        );
                     }
                 }
                 continue;
@@ -351,24 +488,18 @@ fn spawn_processor<R: Runtime>(
                         }
                         VadEvent::SpeechEnded(Some(audio)) => {
                             controller.publish_speaking(&app, generation, false);
-                            let depth = reserve_queue_slot(&queue_depth);
-                            controller.update_queue_depth(&app, generation, depth);
-                            match utterance_sender.try_send(audio) {
-                                Ok(()) => {}
-                                Err(TrySendError::Full(_)) => {
-                                    let depth = release_queue_slot(&queue_depth);
-                                    controller.update_queue_depth(&app, generation, depth);
-                                    controller.report_error(
-                                        &app,
-                                        generation,
-                                        "推論キューが満杯のため発話を破棄しました".into(),
-                                    );
-                                }
-                                Err(TrySendError::Disconnected(_)) => {
-                                    let depth = release_queue_slot(&queue_depth);
-                                    controller.update_queue_depth(&app, generation, depth);
-                                    return;
-                                }
+                            let pushed = utterance_sender.push_latest(audio);
+                            queue_depth.set_speech(pushed.len);
+                            controller.update_queue_depth(&app, generation, queue_depth.total());
+                            if pushed.dropped > 0 {
+                                controller.report_error(
+                                    &app,
+                                    generation,
+                                    format!(
+                                        "処理速度を超えたため古い発話を{}件破棄しました",
+                                        pushed.dropped
+                                    ),
+                                );
                             }
                         }
                         VadEvent::SpeechEnded(None) => {
@@ -382,23 +513,25 @@ fn spawn_processor<R: Runtime>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_inference<R: Runtime>(
+fn spawn_speech_inference<R: Runtime>(
     app: AppHandle<R>,
     controller: Arc<RuntimeController>,
     generation: u64,
-    receiver: Receiver<Vec<f32>>,
-    queue_depth: Arc<AtomicUsize>,
+    receiver: LatestQueueReceiver<Vec<f32>>,
+    translation_sender: Option<LatestQueueSender<TranslationJob>>,
+    queue_depth: Arc<QueueDepth>,
     stop: Arc<AtomicBool>,
     speech: Arc<dyn SpeechEngine>,
-    translation: Option<Arc<dyn TranslationEngine>>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
+        let mut utterance_id = 0_u64;
         while !stop.load(Ordering::SeqCst) && controller.is_generation_current(generation) {
             let Ok(audio) = receiver.recv_timeout(Duration::from_millis(100)) else {
                 continue;
             };
-            let depth = release_queue_slot(&queue_depth);
-            controller.update_queue_depth(&app, generation, depth);
+            queue_depth.set_speech(receiver.len());
+            controller.update_queue_depth(&app, generation, queue_depth.total());
+            utterance_id = utterance_id.saturating_add(1);
             let duration = audio.len() as f64 / 16_000.0;
             let stt_started = Instant::now();
             let transcript = match speech.transcribe(&audio, None) {
@@ -416,10 +549,60 @@ fn spawn_inference<R: Runtime>(
                 break;
             }
             let stt_rtf = stt_started.elapsed().as_secs_f64() / duration.max(0.001);
+            if !controller.publish_transcript_source(
+                &app,
+                generation,
+                utterance_id,
+                transcript.clone(),
+                stt_rtf,
+            ) {
+                break;
+            }
+            let Some(sender) = translation_sender.as_ref() else {
+                continue;
+            };
+            let pushed = sender.push_latest(TranslationJob {
+                utterance_id,
+                transcript,
+                stt_rtf,
+            });
+            queue_depth.set_translation(pushed.len);
+            controller.update_queue_depth(&app, generation, queue_depth.total());
+            if pushed.dropped > 0 {
+                controller.report_error(
+                    &app,
+                    generation,
+                    format!(
+                        "翻訳が追いつかないため古い発話を{}件破棄しました",
+                        pushed.dropped
+                    ),
+                );
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_translation_inference<R: Runtime>(
+    app: AppHandle<R>,
+    controller: Arc<RuntimeController>,
+    generation: u64,
+    receiver: LatestQueueReceiver<TranslationJob>,
+    queue_depth: Arc<QueueDepth>,
+    stop: Arc<AtomicBool>,
+    translation: Arc<dyn TranslationEngine>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) && controller.is_generation_current(generation) {
+            let Ok(job) = receiver.recv_timeout(Duration::from_millis(100)) else {
+                continue;
+            };
+            queue_depth.set_translation(receiver.len());
+            controller.update_queue_depth(&app, generation, queue_depth.total());
             let translation_started = Instant::now();
-            let translated = match (&translation, &transcript.language) {
-                (_, crate::domain::DetectedLanguage::Unknown) => String::new(),
-                (Some(engine), language) => match engine.translate(&transcript.text, language) {
+            let translated = match &job.transcript.language {
+                crate::domain::DetectedLanguage::Unknown => String::new(),
+                language => match translation.translate(&job.transcript.text, language) {
                     Ok(text) => text,
                     Err(error) => {
                         controller.report_error(
@@ -430,42 +613,57 @@ fn spawn_inference<R: Runtime>(
                         String::new()
                     }
                 },
-                (None, _) => String::new(),
             };
             let translation_ms = translation_started.elapsed().as_millis() as u64;
-            controller.publish_transcript(
+            controller.publish_translation(
                 &app,
                 generation,
-                transcript,
+                job.utterance_id,
                 translated,
-                stt_rtf,
+                job.stt_rtf,
                 translation_ms,
             );
         }
     })
 }
 
-fn reserve_queue_slot(queue_depth: &AtomicUsize) -> usize {
-    let previous = queue_depth
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
-            Some(depth.saturating_add(1))
-        })
-        .unwrap();
-    previous.saturating_add(1)
-}
-
-fn release_queue_slot(queue_depth: &AtomicUsize) -> usize {
-    let previous = queue_depth
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
-            Some(depth.saturating_sub(1))
-        })
-        .unwrap();
-    previous.saturating_sub(1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_queue_drops_oldest_pending_item() {
+        let (sender, receiver) = latest_queue(2);
+
+        assert_eq!(
+            sender.push_latest(1),
+            QueuePushResult { len: 1, dropped: 0 }
+        );
+        assert_eq!(
+            sender.push_latest(2),
+            QueuePushResult { len: 2, dropped: 0 }
+        );
+        assert_eq!(
+            sender.push_latest(3),
+            QueuePushResult { len: 2, dropped: 1 }
+        );
+
+        assert_eq!(receiver.recv_timeout(Duration::from_millis(1)).unwrap(), 2);
+        assert_eq!(receiver.recv_timeout(Duration::from_millis(1)).unwrap(), 3);
+        assert_eq!(receiver.len(), 0);
+    }
+
+    #[test]
+    fn queue_depth_tracks_speech_and_translation_queues() {
+        let depth = QueueDepth::default();
+
+        depth.set_speech(2);
+        depth.set_translation(3);
+        assert_eq!(depth.total(), 5);
+
+        depth.set_speech(0);
+        assert_eq!(depth.total(), 3);
+    }
 
     #[test]
     fn microphone_plan_uses_input_devices_and_input_config() {
@@ -510,16 +708,6 @@ mod tests {
             "Speakers",
             "Microphone"
         ));
-    }
-
-    #[test]
-    fn queue_depth_never_wraps_below_zero() {
-        let depth = AtomicUsize::new(0);
-
-        assert_eq!(release_queue_slot(&depth), 0);
-        assert_eq!(depth.load(Ordering::SeqCst), 0);
-        assert_eq!(reserve_queue_slot(&depth), 1);
-        assert_eq!(release_queue_slot(&depth), 0);
     }
 
     #[cfg(windows)]

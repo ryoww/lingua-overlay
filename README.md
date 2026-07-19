@@ -20,6 +20,7 @@ OpenVINOとCTranslate2は、Python 3.13の常駐ワーカーを通じて利用�
 - 設定変更時は必要なモデルパスとランタイムを確認してから保存し、古い世代の推論結果を字幕へ反映しません。
 
 実装済みの範囲と既知の制約は[開発状況](docs/status.md)を参照してください。
+実機で確認した未解決の問題と検証状況は[現在の問題点](docs/current-issues.md)を参照してください。
 コンポーネント間のデータの流れは[アーキテクチャ](docs/architecture.md)を参照してください。
 
 端末へpullして実推論用ビルドを作る場合は、対象OSの手順を参照してください。
@@ -105,6 +106,9 @@ Pythonワーカーが提供する`cuda` extraは、JSON Linesプロトコルか�
 ```text
 model/
 ├── nllb-200-distilled-600M-ct2/
+├── quickmt-ja-en-ct2/
+│   ├── ja-en/
+│   └── en-ja/
 ├── whisper-small-openvino/
 └── whisper/
     ├── ggml-small-q5_1.bin
@@ -122,9 +126,13 @@ uv run --no-sync python scripts/prepare_models.py nllb --dry-run
 
 # 既定のmodelディレクトリへ変換する
 uv run --no-sync python scripts/prepare_models.py nllb --quantization int8
+
+# 日英・英日専用の低遅延QuickMTを取得する
+uv run --no-sync python scripts/prepare_models.py quickmt
 ```
 
 `model-prep`には変換時だけ必要なPyTorchが含まれます。
+QuickMTはCTranslate2 INT8形式で配布されるため変換は不要です。日本語と英語だけに対応し、字幕相当の短文ではNLLB-200 distilled 600Mより低遅延ですが、NLLBのように中国語・韓国語などを日本語へ翻訳することはできません。
 変換後は、使用する端末に対応するPython extraを再同期してください。
 
 Intel NPU用OpenVINO Whisperは、通常ランタイムと分離した公式推奨の変換環境を使用します。

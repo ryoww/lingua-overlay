@@ -65,15 +65,15 @@ describe("App", () => {
     expect(within(speechCard!).getByRole("option", { name: /OpenVINO \/ NPU/ })).toBeDisabled();
   });
 
-  it("翻訳モデルにはworker対応済みのNLLBだけを表示する", async () => {
+  it("翻訳モデルには高品質NLLBと高速QuickMTを表示する", async () => {
     render(<App />);
     await screen.findByText("Intel Core Ultra 7 155U");
 
     const translationCard = screen.getByRole("heading", { name: "翻訳" }).closest("article");
     const modelSelect = within(translationCard!).getByLabelText("モデル");
-    expect(within(modelSelect).getAllByRole("option")).toHaveLength(1);
+    expect(within(modelSelect).getAllByRole("option")).toHaveLength(2);
     expect(within(modelSelect).getByRole("option", { name: "NLLB-200 distilled 600M" })).toBeVisible();
-    expect(screen.queryByText(/OPUS-MT/)).toBeNull();
+    expect(within(modelSelect).getByRole("option", { name: "QuickMT 日↔英（高速）" })).toBeVisible();
   });
 
   it("開始と停止で実行状態と操作ラベルを切り替える", async () => {

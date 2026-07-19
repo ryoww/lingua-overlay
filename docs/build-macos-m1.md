@@ -22,12 +22,12 @@ xcode-select -p || xcode-select --install
 brew install cmake llvm uv
 ```
 
-[Voltaの公式手順](https://docs.volta.sh/guide/getting-started)と[Rustの公式手順](https://www.rust-lang.org/tools/install)でVoltaとRustを導入します。
-新しいターミナルを開いた後、リポジトリが指定するバージョンを有効にします。
+[Node.jsのバージョン管理ツール（nvm、fnm、asdfなど）の公式手順](https://nodejs.org/en/download/package-manager)と[Rustの公式手順](https://www.rust-lang.org/tools/install)で、Node.jsのバージョン管理ツールとRustを導入します。
+新しいターミナルを開いた後、使用するツールの手順に従ってNode.js 24.14.0とpnpm 10.33.0を有効にします。
 
 ```bash
-volta install node@24.14.0
-volta install pnpm@10.33.0
+node --version  # v24.14.0
+pnpm --version  # 10.33.0
 rustup default stable
 ```
 
@@ -256,7 +256,7 @@ macOSが14.6以降であること、システム音声収録権限、既定出�
 ## 公式資料
 
 - [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
-- [Volta Getting Started](https://docs.volta.sh/guide/getting-started)
+- [Node.jsのバージョン管理](https://nodejs.org/en/download/package-manager)
 - [uv installation](https://docs.astral.sh/uv/getting-started/installation/)
 - [Install Rust](https://www.rust-lang.org/tools/install)
 - [whisper.cpp model documentation](https://github.com/ggml-org/whisper.cpp/blob/master/models/README.md)

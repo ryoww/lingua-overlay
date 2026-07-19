@@ -6,6 +6,7 @@ pub enum Preset {
     Auto,
     M1Balanced,
     IntelNpuBalanced,
+    IntelGpuBalanced,
     RtxQuality,
     Custom,
 }
@@ -28,6 +29,17 @@ pub enum TranslationBackend {
     Mock,
     Ctranslate2Cpu,
     Ctranslate2Cuda,
+}
+
+pub const NLLB_TRANSLATION_MODEL: &str = "nllb-200-distilled-600m";
+pub const OPUS_MT_JA_EN_TRANSLATION_MODEL: &str = "opus-mt-ja-en";
+pub const QUICKMT_JA_EN_TRANSLATION_MODEL: &str = "quickmt-ja-en";
+
+pub fn is_supported_translation_model(model: &str) -> bool {
+    matches!(
+        model,
+        NLLB_TRANSLATION_MODEL | QUICKMT_JA_EN_TRANSLATION_MODEL
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +154,7 @@ impl Default for TranslationSettings {
         Self {
             enabled: true,
             backend: TranslationBackend::Mock,
-            model: "nllb-200-distilled-600m".into(),
+            model: NLLB_TRANSLATION_MODEL.into(),
             model_path: "./model/nllb-200-distilled-600M-ct2".into(),
             device: "auto".into(),
             compute_type: "int8".into(),
@@ -290,6 +302,19 @@ impl AppSettings {
                 settings.speech.compute_type = "int8".into();
                 settings.translation.backend = TranslationBackend::Ctranslate2Cpu;
                 settings.translation.device = "cpu".into();
+                // Intel CPUのNLLB 600Mは字幕には遅いため、既定は日英専用のQuickMT。
+                settings.translation.model = QUICKMT_JA_EN_TRANSLATION_MODEL.into();
+                settings.translation.model_path = "./model/quickmt-ja-en-ct2".into();
+            }
+            Preset::IntelGpuBalanced => {
+                settings.speech.backend = SpeechBackend::OpenvinoGpu;
+                settings.speech.model_path = "./model/whisper-small-openvino".into();
+                settings.speech.device = "gpu".into();
+                settings.speech.compute_type = "int8".into();
+                settings.translation.backend = TranslationBackend::Ctranslate2Cpu;
+                settings.translation.device = "cpu".into();
+                settings.translation.model = QUICKMT_JA_EN_TRANSLATION_MODEL.into();
+                settings.translation.model_path = "./model/quickmt-ja-en-ct2".into();
             }
             Preset::RtxQuality => {
                 settings.speech.backend = SpeechBackend::WhisperCppCuda;

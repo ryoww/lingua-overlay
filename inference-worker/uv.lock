@@ -283,6 +283,7 @@ translation = [
 [package.dev-dependencies]
 model-prep = [
     { name = "ctranslate2" },
+    { name = "huggingface-hub" },
     { name = "optimum-intel", extra = ["openvino"] },
     { name = "protobuf" },
     { name = "sentencepiece" },
@@ -305,6 +306,7 @@ provides-extras = ["translation", "openvino", "cuda"]
 [package.metadata.requires-dev]
 model-prep = [
     { name = "ctranslate2", specifier = ">=4.8.1,<4.9" },
+    { name = "huggingface-hub", specifier = ">=0.34,<1" },
     { name = "optimum-intel", extras = ["openvino"], specifier = ">=2.0,<2.1" },
     { name = "protobuf", specifier = ">=5,<7" },
     { name = "sentencepiece", specifier = ">=0.2.1,<0.3" },

@@ -39,6 +39,7 @@ class InferenceWorker:
             "probe": self.probe,
             "translate": self.translate,
             "transcribe": self.transcribe,
+            "warmup": self.warmup,
         }
 
     def dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -71,7 +72,7 @@ class InferenceWorker:
     def translate(self, params: dict[str, Any]) -> dict[str, Any]:
         self._require_only(
             params,
-            {"text", "sourceLanguage", "targetLanguage", "backend", "modelPath", "computeType", "beamSize"},
+            {"text", "sourceLanguage", "targetLanguage", "backend", "model", "modelPath", "computeType", "beamSize"},
         )
         text = self._required_string(params, "text")
         source_language = normalize_language(params.get("sourceLanguage"), field="sourceLanguage")
@@ -79,6 +80,7 @@ class InferenceWorker:
         if source_language == target_language:
             raise invalid_request("翻訳元と翻訳先には異なる言語を指定してください。")
         backend = self._backend(params.get("backend", "mock"), _TRANSLATION_BACKENDS)
+        model = self._translation_model(params.get("model", "nllb-200-distilled-600m"))
         compute_type = self._compute_type(params.get("computeType", "auto"))
         beam_size = self._positive_int(params.get("beamSize", 1), "beamSize", maximum=16)
         model_path = self._model_path(
@@ -97,16 +99,118 @@ class InferenceWorker:
                 model_path=model_path,
                 compute_type=compute_type,
                 beam_size=beam_size,
+                model=model,
             )
         return {
             "text": translated,
             "sourceLanguage": source_language,
             "targetLanguage": target_language,
             "backend": backend,
+            "model": model,
             "modelPath": str(model_path),
             "computeType": compute_type,
             "beamSize": beam_size,
         }
+
+    def warmup(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Pre-build speech pipeline and translation translator so the first
+        real inference call does not pay the model-load cost."""
+        self._require_only(params, {"speech", "translation"})
+        result: dict[str, Any] = {}
+
+        speech = params.get("speech")
+        if isinstance(speech, dict):
+            self._require_only(
+                speech,
+                {"backend", "modelPath", "device", "computeType", "beamSize"},
+            )
+            backend = self._backend(speech.get("backend", "mock"), _TRANSCRIPTION_BACKENDS)
+            default_model = (
+                "whisper-small-ct2" if backend == "faster_whisper_cuda" else "whisper-small-openvino"
+            )
+            model_path = self._model_path(speech.get("modelPath"), default_name=default_model)
+            device = speech.get("device", "auto")
+            if not isinstance(device, str) or not device.strip():
+                raise invalid_request("speech.deviceには文字列を指定してください。")
+            device = device.strip()
+            beam_size = self._positive_int(speech.get("beamSize", 1), "beamSize", maximum=16)
+
+            if backend == "mock":
+                result["speech"] = {"status": "skipped", "backend": backend}
+            elif backend.startswith("openvino_"):
+                built = self.backends.preload_openvino_pipeline(
+                    backend=backend, model_path=model_path, device=device
+                )
+                self.backends.warmup_openvino_pipeline(
+                    backend=backend,
+                    model_path=model_path,
+                    device=device,
+                    beam_size=beam_size,
+                )
+                result["speech"] = {
+                    "status": "warmed" if built else "cached",
+                    "backend": backend,
+                    "modelPath": str(model_path),
+                    "inference": "warmed",
+                }
+            else:
+                # faster-whisper has no cheap warmup; leave for first transcribe call
+                result["speech"] = {"status": "not_supported", "backend": backend}
+        elif speech is not None:
+            raise invalid_request("speedにはオブジェクトまたはnullを指定してください。")
+
+        translation = params.get("translation")
+        if isinstance(translation, dict):
+            self._require_only(
+                translation,
+                {"backend", "model", "modelPath", "computeType", "beamSize", "sourceLanguages"},
+            )
+            backend = self._backend(translation.get("backend", "mock"), _TRANSLATION_BACKENDS)
+            model = self._translation_model(translation.get("model", "nllb-200-distilled-600m"))
+            compute_type = self._compute_type(translation.get("computeType", "auto"))
+            beam_size = self._positive_int(translation.get("beamSize", 1), "beamSize", maximum=16)
+            model_path = self._model_path(
+                translation.get("modelPath"),
+                default_name="nllb-200-distilled-600M-ct2",
+            )
+            if backend == "mock":
+                result["translation"] = {"status": "skipped", "backend": backend}
+            else:
+                raw_sources = translation.get("sourceLanguages", ["eng_Latn", "jpn_Jpan"])
+                if not isinstance(raw_sources, list) or not raw_sources:
+                    raise invalid_request("translation.sourceLanguagesには1つ以上の言語を指定してください")
+                sources = [normalize_language(value, field="sourceLanguages") for value in raw_sources]
+                for source_language in sources:
+                    target_language = "eng_Latn" if source_language == "jpn_Jpan" else "jpn_Jpan"
+                    self.backends.translate_ctranslate2(
+                        text="Warmup sentence.",
+                        source_language=source_language,
+                        target_language=target_language,
+                        backend=backend,
+                        model_path=model_path,
+                        compute_type=compute_type,
+                        beam_size=beam_size,
+                        model=model,
+                    )
+                result["translation"] = {
+                    "status": "warmed",
+                    "backend": backend,
+                    "model": model,
+                    "modelPath": str(model_path),
+                    "computeType": compute_type,
+                    "sources": sources,
+                    "inference": "warmed",
+                }
+        elif translation is not None:
+            raise invalid_request("translationにはオブジェクトまたはnullを指定してください。")
+
+        return result
+
+    @staticmethod
+    def _translation_model(value: object) -> str:
+        if value in {"nllb-200-distilled-600m", "opus-mt-ja-en", "quickmt-ja-en"}:
+            return str(value)
+        raise invalid_request("modelには対応する翻訳モデルを指定してください。")
 
     def transcribe(self, params: dict[str, Any]) -> dict[str, Any]:
         self._require_only(

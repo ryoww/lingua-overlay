@@ -2,6 +2,7 @@ export type PresetId =
   | "auto"
   | "m1_balanced"
   | "intel_npu_balanced"
+  | "intel_gpu_balanced"
   | "rtx_quality"
   | "custom";
 
@@ -196,7 +197,7 @@ export type AppEventMap = {
 };
 
 export const SPEECH_MODELS = ["whisper-small", "whisper-medium", "whisper-large-v3-turbo", "whisper-large-v3"] as const;
-export const TRANSLATION_MODELS = ["nllb-200-distilled-600m"] as const;
+export const TRANSLATION_MODELS = ["nllb-200-distilled-600m", "quickmt-ja-en"] as const;
 export const DEVICES = ["auto", "cpu", "metal", "npu", "gpu", "cuda:0"] as const;
 export const COMPUTE_TYPES = ["int8", "q5_1", "float16", "float32"] as const;
 
@@ -244,7 +245,9 @@ export function normalizeSpeechSettings(current: SpeechSettings, patch: Partial<
 }
 
 function translationModelPath(model: string) {
-  return model === "nllb-200-distilled-600m" ? "./model/nllb-200-distilled-600M-ct2" : "";
+  if (model === "nllb-200-distilled-600m") return "./model/nllb-200-distilled-600M-ct2";
+  if (model === "quickmt-ja-en") return "./model/quickmt-ja-en-ct2";
+  return "";
 }
 
 function parseJsonObject(value: string): unknown {
@@ -287,6 +290,10 @@ export function normalizeTranslationSettings(
 ): TranslationSettings {
   const backendChanged = patch.backend !== undefined && patch.backend !== current.backend;
   const next = { ...current, ...patch };
+
+  if (!TRANSLATION_MODELS.includes(next.model as (typeof TRANSLATION_MODELS)[number])) {
+    next.model = "nllb-200-distilled-600m";
+  }
 
   if (backendChanged) {
     if (next.backend === "disabled") Object.assign(next, { enabled: false, device: "cpu", computeType: "int8" });
@@ -367,7 +374,32 @@ export const PRESET_SETTINGS: Record<Exclude<PresetId, "custom">, AppSettings> =
       computeType: "int8",
       modelPath: "./model/whisper-small-openvino",
     },
-    translation: { ...DEFAULT_SETTINGS.translation, backend: "ctranslate2_cpu", device: "cpu" },
+    // Intel CPUのNLLB 600Mは字幕には遅い（日→英 653 ms）ため、既定は日英専用のQuickMT（98 ms）。
+    translation: {
+      ...DEFAULT_SETTINGS.translation,
+      backend: "ctranslate2_cpu",
+      device: "cpu",
+      model: "quickmt-ja-en",
+      modelPath: "./model/quickmt-ja-en-ct2",
+    },
+  },
+  intel_gpu_balanced: {
+    ...structuredClone(DEFAULT_SETTINGS),
+    preset: "intel_gpu_balanced",
+    speech: {
+      ...DEFAULT_SETTINGS.speech,
+      backend: "openvino_gpu",
+      device: "gpu",
+      computeType: "int8",
+      modelPath: "./model/whisper-small-openvino",
+    },
+    translation: {
+      ...DEFAULT_SETTINGS.translation,
+      backend: "ctranslate2_cpu",
+      device: "cpu",
+      model: "quickmt-ja-en",
+      modelPath: "./model/quickmt-ja-en-ct2",
+    },
   },
   rtx_quality: {
     ...structuredClone(DEFAULT_SETTINGS),

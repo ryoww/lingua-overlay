@@ -8,7 +8,11 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::{
-    domain::{AppSettings, DetectedLanguage, SpeechBackend, TranslationBackend},
+    domain::{
+        AppSettings, DetectedLanguage, NLLB_TRANSLATION_MODEL, OPUS_MT_JA_EN_TRANSLATION_MODEL,
+        QUICKMT_JA_EN_TRANSLATION_MODEL, SpeechBackend, TranslationBackend,
+        is_supported_translation_model,
+    },
     runtime::{
         MockSpeechEngine, MockTranslationEngine, SpeechEngine, TranscriptOutput, TranslationEngine,
     },
@@ -18,7 +22,8 @@ use crate::{
 pub struct EngineEnvironment {
     repo_root: PathBuf,
     cache_directory: PathBuf,
-    worker: Mutex<Option<Arc<WorkerClient>>>,
+    speech_worker: Mutex<Option<Arc<WorkerClient>>>,
+    translation_worker: Mutex<Option<Arc<WorkerClient>>>,
 }
 
 impl EngineEnvironment {
@@ -26,12 +31,16 @@ impl EngineEnvironment {
         Self {
             repo_root,
             cache_directory,
-            worker: Mutex::new(None),
+            speech_worker: Mutex::new(None),
+            translation_worker: Mutex::new(None),
         }
     }
 
-    fn worker(&self) -> Result<Arc<WorkerClient>, String> {
-        let mut worker = self.worker.lock().unwrap();
+    fn worker_for(
+        &self,
+        slot: &Mutex<Option<Arc<WorkerClient>>>,
+    ) -> Result<Arc<WorkerClient>, String> {
+        let mut worker = slot.lock().unwrap();
         if let Some(client) = worker.as_ref() {
             return Ok(client.clone());
         }
@@ -45,6 +54,14 @@ impl EngineEnvironment {
         Ok(client)
     }
 
+    fn speech_worker(&self) -> Result<Arc<WorkerClient>, String> {
+        self.worker_for(&self.speech_worker)
+    }
+
+    fn translation_worker(&self) -> Result<Arc<WorkerClient>, String> {
+        self.worker_for(&self.translation_worker)
+    }
+
     fn resolve_model_path(&self, configured: &str) -> PathBuf {
         let path = PathBuf::from(configured);
         if path.is_absolute() {
@@ -55,7 +72,10 @@ impl EngineEnvironment {
     }
 
     pub fn cancel_worker(&self) {
-        if let Some(worker) = self.worker.lock().unwrap().as_ref() {
+        if let Some(worker) = self.speech_worker.lock().unwrap().as_ref() {
+            worker.cancel();
+        }
+        if let Some(worker) = self.translation_worker.lock().unwrap().as_ref() {
             worker.cancel();
         }
     }
@@ -93,7 +113,7 @@ pub fn create_speech_engine(
             };
             let model_path = environment.resolve_model_path(&settings.speech.model_path);
             ensure_model_directory(&model_path, "OpenVINO Whisper")?;
-            let worker = environment.worker()?;
+            let worker = environment.speech_worker()?;
             ensure_worker_backend(&worker, backend)?;
             Ok(Arc::new(WorkerSpeechEngine {
                 backend: settings.speech.backend,
@@ -136,13 +156,14 @@ pub fn create_translation_engine(
                 "ctranslate2_cpu"
             };
             let model_path = environment.resolve_model_path(&settings.translation.model_path);
-            ensure_model_directory(&model_path, "CTranslate2 NLLB")?;
-            let worker = environment.worker()?;
+            ensure_translation_model_directory(&settings.translation.model, &model_path)?;
+            let worker = environment.translation_worker()?;
             ensure_worker_backend(&worker, backend)?;
             Ok(Some(Arc::new(WorkerTranslationEngine {
                 backend: settings.translation.backend,
                 worker,
                 worker_backend: backend.into(),
+                model: settings.translation.model.clone(),
                 model_path,
                 compute_type: normalize_worker_compute_type(&settings.translation.compute_type),
                 beam_size: settings.translation.beam_size,
@@ -150,6 +171,24 @@ pub fn create_translation_engine(
         }
         TranslationBackend::Disabled => Ok(None),
     }
+}
+
+fn ensure_translation_model_directory(model: &str, path: &Path) -> Result<(), String> {
+    if !is_supported_translation_model(model) {
+        return Err(format!("未対応の翻訳モデルです: {model}"));
+    }
+    ensure_model_directory(path, "CTranslate2翻訳")?;
+    if model == OPUS_MT_JA_EN_TRANSLATION_MODEL {
+        for direction in ["ja-en", "en-ja"] {
+            ensure_model_directory(&path.join(direction), "OPUS-MT")?;
+        }
+    }
+    if model == QUICKMT_JA_EN_TRANSLATION_MODEL {
+        for direction in ["ja-en", "en-ja"] {
+            ensure_model_directory(&path.join(direction), "QuickMT")?;
+        }
+    }
+    Ok(())
 }
 
 fn ensure_model_directory(path: &Path, label: &str) -> Result<(), String> {
@@ -227,12 +266,35 @@ impl SpeechEngine for WorkerSpeechEngine {
         let language = map_detected_language(result.get("language").and_then(Value::as_str));
         Ok(TranscriptOutput { text, language })
     }
+
+    fn warmup(&self) -> Result<(), String> {
+        match self.worker.request(
+            "warmup",
+            json!({
+                "speech": {
+                    "backend": self.worker_backend,
+                    "modelPath": self.model_path,
+                    "device": self.device,
+                    "computeType": self.compute_type,
+                    "beamSize": self.beam_size,
+                }
+            }),
+        ) {
+            Ok(_) => Ok(()),
+            // A cancellation means another apply_settings / stop_session
+            // superseded this warmup, so its follow-up warmup will finish the
+            // job; do not surface it as a failure.
+            Err(WorkerClientError::Cancelled(_)) => Ok(()),
+            Err(error) => Err(worker_error(error)),
+        }
+    }
 }
 
 struct WorkerTranslationEngine {
     backend: TranslationBackend,
     worker: Arc<WorkerClient>,
     worker_backend: String,
+    model: String,
     model_path: PathBuf,
     compute_type: String,
     beam_size: u16,
@@ -244,7 +306,7 @@ impl TranslationEngine for WorkerTranslationEngine {
     }
 
     fn translate(&self, text: &str, source: &DetectedLanguage) -> Result<String, String> {
-        let (source_language, target_language) = nllb_direction(source)?;
+        let (source_language, target_language) = translation_direction(&self.model, source)?;
         let result = self
             .worker
             .request(
@@ -254,6 +316,7 @@ impl TranslationEngine for WorkerTranslationEngine {
                     "sourceLanguage": source_language,
                     "targetLanguage": target_language,
                     "backend": self.worker_backend,
+                    "model": self.model,
                     "modelPath": self.model_path,
                     "computeType": self.compute_type,
                     "beamSize": self.beam_size,
@@ -264,6 +327,26 @@ impl TranslationEngine for WorkerTranslationEngine {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| "worker translate resultにtextがありません".into())
+    }
+
+    fn warmup(&self) -> Result<(), String> {
+        match self.worker.request(
+            "warmup",
+            json!({
+                "translation": {
+                    "backend": self.worker_backend,
+                    "model": self.model,
+                    "modelPath": self.model_path,
+                    "computeType": self.compute_type,
+                    "beamSize": self.beam_size,
+                    "sourceLanguages": ["jpn_Jpan", "eng_Latn"],
+                }
+            }),
+        ) {
+            Ok(_) => Ok(()),
+            Err(WorkerClientError::Cancelled(_)) => Ok(()),
+            Err(error) => Err(worker_error(error)),
+        }
     }
 }
 
@@ -305,12 +388,42 @@ fn normalize_language_code(raw: &str) -> String {
     match trimmed {
         "eng" | "english" | "eng_latn" => "en".to_owned(),
         "jpn" | "japanese" | "jpn_jpan" | "日本語" => "ja".to_owned(),
-        other => other.split(&['-', '_'][..]).next().unwrap_or(other).to_owned(),
+        other => other
+            .split(&['-', '_'][..])
+            .next()
+            .unwrap_or(other)
+            .to_owned(),
     }
 }
 
 fn is_japanese_code(code: &str) -> bool {
     matches!(code, "ja" | "jpn")
+}
+
+fn translation_direction(
+    model: &str,
+    language: &DetectedLanguage,
+) -> Result<(String, String), String> {
+    match model {
+        NLLB_TRANSLATION_MODEL => nllb_direction(language),
+        OPUS_MT_JA_EN_TRANSLATION_MODEL => opus_mt_direction(language),
+        QUICKMT_JA_EN_TRANSLATION_MODEL => opus_mt_direction(language),
+        _ => Err(format!("未対応の翻訳モデルです: {model}")),
+    }
+}
+
+fn opus_mt_direction(language: &DetectedLanguage) -> Result<(String, String), String> {
+    match language {
+        DetectedLanguage::Japanese => Ok(("jpn_Jpan".to_owned(), "eng_Latn".to_owned())),
+        DetectedLanguage::NonJapanese { code } if code.as_deref() == Some("en") => {
+            Ok(("eng_Latn".to_owned(), "jpn_Jpan".to_owned()))
+        }
+        DetectedLanguage::NonJapanese { code } => Err(format!(
+            "OPUS-MT高速モデルは英語と日本語だけに対応しています ({})",
+            code.as_deref().unwrap_or("不明")
+        )),
+        DetectedLanguage::Unknown => Err("言語を判定できなかったため翻訳を実行しません".into()),
+    }
 }
 
 fn nllb_direction(language: &DetectedLanguage) -> Result<(String, String), String> {
@@ -325,9 +438,7 @@ fn nllb_direction(language: &DetectedLanguage) -> Result<(String, String), Strin
             })?;
             Ok((source.to_owned(), "jpn_Jpan".to_owned()))
         }
-        DetectedLanguage::Unknown => {
-            Err("言語を判定できなかったため翻訳を実行しません".into())
-        }
+        DetectedLanguage::Unknown => Err("言語を判定できなかったため翻訳を実行しません".into()),
     }
 }
 
@@ -583,6 +694,45 @@ mod tests {
             ("kor_Hang".to_owned(), "jpn_Jpan".to_owned())
         );
         assert!(nllb_direction(&DetectedLanguage::non_japanese("xx")).is_err());
+    }
+
+    #[test]
+    fn opus_mt_only_accepts_japanese_and_english_and_keeps_the_same_direction_contract() {
+        assert_eq!(
+            translation_direction("opus-mt-ja-en", &DetectedLanguage::Japanese).unwrap(),
+            ("jpn_Jpan".to_owned(), "eng_Latn".to_owned())
+        );
+        assert_eq!(
+            translation_direction("opus-mt-ja-en", &DetectedLanguage::non_japanese("en")).unwrap(),
+            ("eng_Latn".to_owned(), "jpn_Jpan".to_owned())
+        );
+        assert!(
+            translation_direction("opus-mt-ja-en", &DetectedLanguage::non_japanese("ko")).is_err()
+        );
+    }
+
+    #[test]
+    fn quickmt_only_accepts_japanese_and_english_and_keeps_the_same_direction_contract() {
+        assert_eq!(
+            translation_direction(QUICKMT_JA_EN_TRANSLATION_MODEL, &DetectedLanguage::Japanese)
+                .unwrap(),
+            ("jpn_Jpan".to_owned(), "eng_Latn".to_owned())
+        );
+        assert_eq!(
+            translation_direction(
+                QUICKMT_JA_EN_TRANSLATION_MODEL,
+                &DetectedLanguage::non_japanese("en")
+            )
+            .unwrap(),
+            ("eng_Latn".to_owned(), "jpn_Jpan".to_owned())
+        );
+        assert!(
+            translation_direction(
+                QUICKMT_JA_EN_TRANSLATION_MODEL,
+                &DetectedLanguage::non_japanese("ko")
+            )
+            .is_err()
+        );
     }
 
     #[test]

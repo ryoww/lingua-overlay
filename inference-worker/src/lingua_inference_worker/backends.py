@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -13,17 +14,107 @@ from .wav_audio import read_normalized_samples, validate_wav
 
 LOGGER = logging.getLogger(__name__)
 
+NLLB_MODEL = "nllb-200-distilled-600m"
+OPUS_MT_JA_EN_MODEL = "opus-mt-ja-en"
+QUICKMT_JA_EN_MODEL = "quickmt-ja-en"
+
 
 class BackendManager:
     def __init__(self) -> None:
-        self._translators: dict[tuple[str, str, str], Any] = {}
+        self._translators: dict[tuple[str, str, str, int, int], Any] = {}
         self._tokenizers: dict[tuple[str, str], Any] = {}
+        self._quickmt_tokenizers: dict[str, tuple[Any, Any]] = {}
         self._openvino_pipelines: dict[tuple[str, str], Any] = {}
         self._whisper_models: dict[tuple[str, str, int, str], Any] = {}
 
     def mock_translate(self, text: str, target_language: str) -> str:
         target = "ja" if target_language == "jpn_Jpan" else "en"
         return f"[mock {target}] {text}"
+
+    def preload_ctranslate2_translator(
+        self,
+        *,
+        backend: str,
+        model_path: Path,
+        compute_type: str,
+        model: str = NLLB_MODEL,
+    ) -> bool:
+        """Build and cache a CTranslate2 Translator without doing inference.
+
+        Returns True if the translator was newly built, False if already cached.
+        """
+        ctranslate2 = self._import_optional("ctranslate2", backend, "translation")
+        if model != QUICKMT_JA_EN_MODEL:
+            self._import_optional("transformers", backend, "translation")
+        self._import_optional("sentencepiece", backend, "translation")
+        self._require_model(model_path)
+        device = "cuda" if backend == "ctranslate2_cuda" else "cpu"
+        inter_threads, intra_threads = self._translation_thread_counts(device)
+        translator_key = (str(model_path), device, compute_type, inter_threads, intra_threads)
+        if translator_key in self._translators:
+            return False
+        translator_options: dict[str, Any] = {
+            "device": device,
+            "compute_type": compute_type,
+        }
+        if device == "cpu":
+            translator_options.update(
+                inter_threads=inter_threads,
+                intra_threads=intra_threads,
+            )
+        self._translators[translator_key] = ctranslate2.Translator(str(model_path), **translator_options)
+        return True
+
+    def preload_openvino_pipeline(
+        self,
+        *,
+        backend: str,
+        model_path: Path,
+        device: str,
+    ) -> bool:
+        """Build and cache an OpenVINO WhisperPipeline without doing inference.
+
+        Returns True if newly built, False if already cached.
+        """
+        openvino_genai = self._import_optional("openvino_genai", backend, "openvino")
+        self._require_model(model_path)
+        device_name = self._openvino_device(backend, device)
+        pipeline_key = (str(model_path), device_name)
+        if pipeline_key in self._openvino_pipelines:
+            return False
+        pipeline_kwargs: dict[str, Any] = {}
+        if device_name == "NPU" or device_name.startswith("GPU"):
+            cache_root = cache_directory() / "openvino"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            pipeline_kwargs["CACHE_DIR"] = str(cache_root)
+        self._openvino_pipelines[pipeline_key] = openvino_genai.WhisperPipeline(
+            str(model_path), device_name, **pipeline_kwargs
+        )
+        return True
+
+    def warmup_openvino_pipeline(
+        self,
+        *,
+        backend: str,
+        model_path: Path,
+        device: str,
+        beam_size: int,
+    ) -> None:
+        """Run one real inference to compile the OpenVINO execution path."""
+        numpy = self._import_optional("numpy", backend, "openvino")
+        self.preload_openvino_pipeline(
+            backend=backend,
+            model_path=model_path,
+            device=device,
+        )
+        device_name = self._openvino_device(backend, device)
+        pipeline = self._openvino_pipelines[(str(model_path), device_name)]
+        pipeline.generate(
+            numpy.zeros(16_000, dtype=numpy.float32),
+            task="transcribe",
+            num_beams=beam_size,
+            return_timestamps=False,
+        )
 
     def translate_ctranslate2(
         self,
@@ -35,41 +126,67 @@ class BackendManager:
         model_path: Path,
         compute_type: str,
         beam_size: int,
+        model: str = NLLB_MODEL,
     ) -> str:
-        ctranslate2 = self._import_optional("ctranslate2", backend, "translation")
-        transformers = self._import_optional("transformers", backend, "translation")
-        self._import_optional("sentencepiece", backend, "translation")
-        self._require_model(model_path)
-        device = "cuda" if backend == "ctranslate2_cuda" else "cpu"
-        translator_key = (str(model_path), device, compute_type)
         try:
-            translator = self._translators.get(translator_key)
-            if translator is None:
-                translator = ctranslate2.Translator(
-                    str(model_path),
-                    device=device,
-                    compute_type=compute_type,
-                )
-                self._translators[translator_key] = translator
+            effective_model_path = self._translation_model_path(
+                model=model,
+                model_path=model_path,
+                source_language=source_language,
+                target_language=target_language,
+            )
+            self.preload_ctranslate2_translator(
+                backend=backend, model_path=effective_model_path, compute_type=compute_type, model=model
+            )
+            device = "cuda" if backend == "ctranslate2_cuda" else "cpu"
+            inter_threads, intra_threads = self._translation_thread_counts(device)
+            translator = self._translators[
+                (str(effective_model_path), device, compute_type, inter_threads, intra_threads)
+            ]
 
-            tokenizer_key = (str(model_path), source_language)
+            if model == QUICKMT_JA_EN_MODEL:
+                sentencepiece = self._import_optional("sentencepiece", backend, "translation")
+                tokenizers = self._quickmt_tokenizers.get(str(effective_model_path))
+                if tokenizers is None:
+                    tokenizers = (
+                        sentencepiece.SentencePieceProcessor(model_file=str(effective_model_path / "src.spm.model")),
+                        sentencepiece.SentencePieceProcessor(model_file=str(effective_model_path / "tgt.spm.model")),
+                    )
+                    self._quickmt_tokenizers[str(effective_model_path)] = tokenizers
+                source_tokens = tokenizers[0].encode(text, out_type=str)
+                results = translator.translate_batch([source_tokens], beam_size=beam_size)
+                return str(tokenizers[1].decode(results[0].hypotheses[0])).strip()
+
+            transformers = self._import_optional("transformers", backend, "translation")
+            tokenizer_key = (str(effective_model_path), source_language if model == NLLB_MODEL else "")
             tokenizer = self._tokenizers.get(tokenizer_key)
             if tokenizer is None:
-                tokenizer = transformers.AutoTokenizer.from_pretrained(
-                    str(model_path),
-                    src_lang=source_language,
-                    local_files_only=True,
-                    cache_dir=str(cache_directory()),
-                )
+                if model == NLLB_MODEL:
+                    tokenizer = transformers.AutoTokenizer.from_pretrained(
+                        str(effective_model_path),
+                        src_lang=source_language,
+                        local_files_only=True,
+                        cache_dir=str(cache_directory()),
+                    )
+                else:
+                    tokenizer = transformers.MarianTokenizer.from_pretrained(
+                        str(effective_model_path),
+                        local_files_only=True,
+                        cache_dir=str(cache_directory()),
+                    )
                 self._tokenizers[tokenizer_key] = tokenizer
 
             source_tokens = tokenizer.convert_ids_to_tokens(tokenizer.encode(text))
-            results = translator.translate_batch(
-                [source_tokens],
-                target_prefix=[[target_language]],
-                beam_size=beam_size,
-            )
-            target_tokens = results[0].hypotheses[0][1:]
+            if model == NLLB_MODEL:
+                results = translator.translate_batch(
+                    [source_tokens],
+                    target_prefix=[[target_language]],
+                    beam_size=beam_size,
+                )
+                target_tokens = results[0].hypotheses[0][1:]
+            else:
+                results = translator.translate_batch([source_tokens], beam_size=beam_size)
+                target_tokens = results[0].hypotheses[0]
             target_ids = tokenizer.convert_tokens_to_ids(target_tokens)
             return str(tokenizer.decode(target_ids, skip_special_tokens=True)).strip()
         except WorkerError:
@@ -81,6 +198,54 @@ class BackendManager:
                 {"backend": backend, "reason": f"{type(exc).__name__}: {exc}"},
             ) from exc
 
+    @staticmethod
+    def _translation_model_path(
+        *,
+        model: str,
+        model_path: Path,
+        source_language: str,
+        target_language: str,
+    ) -> Path:
+        if model == NLLB_MODEL:
+            return model_path
+        if model == OPUS_MT_JA_EN_MODEL:
+            if (source_language, target_language) == ("jpn_Jpan", "eng_Latn"):
+                return model_path / "ja-en"
+            if (source_language, target_language) == ("eng_Latn", "jpn_Jpan"):
+                return model_path / "en-ja"
+            raise WorkerError(
+                "invalid_request",
+                "OPUS-MT高速モデルは日本語と英語の双方向翻訳だけに対応しています。",
+                {"sourceLanguage": source_language, "targetLanguage": target_language},
+            )
+        if model == QUICKMT_JA_EN_MODEL:
+            if (source_language, target_language) == ("jpn_Jpan", "eng_Latn"):
+                return model_path / "ja-en"
+            if (source_language, target_language) == ("eng_Latn", "jpn_Jpan"):
+                return model_path / "en-ja"
+            raise WorkerError(
+                "invalid_request",
+                "QuickMT高速モデルは日本語と英語の双方向翻訳だけに対応しています。",
+                {"sourceLanguage": source_language, "targetLanguage": target_language},
+            )
+        raise WorkerError("invalid_request", "未知の翻訳モデルです。", {"model": model})
+
+    @staticmethod
+    def _translation_thread_counts(device: str) -> tuple[int, int]:
+        """Return the low-latency CTranslate2 CPU profile.
+
+        The translation worker processes one subtitle at a time, so additional
+        inter-request workers only contend for CPU.  On the Core Ultra 7 155U
+        the median latency for the current NLLB 600M int8 model was lowest at
+        four intra-request threads; using more threads caused severe contention
+        with the rest of the desktop application.  Keep the profile bounded on
+        smaller CPUs while leaving CUDA scheduling to CTranslate2.
+        """
+        if device != "cpu":
+            return (0, 0)
+        available = os.cpu_count() or 1
+        return (1, min(4, available))
+
     def transcribe_openvino(
         self,
         *,
@@ -91,18 +256,13 @@ class BackendManager:
         language: str | None,
         beam_size: int,
     ) -> dict[str, Any]:
-        openvino_genai = self._import_optional("openvino_genai", backend, "openvino")
         numpy = self._import_optional("numpy", backend, "openvino")
-        self._require_model(model_path)
         device_name = self._openvino_device(backend, device)
         info, samples = read_normalized_samples(audio_path)
         raw_speech = numpy.ascontiguousarray(samples, dtype=numpy.float32)
-        pipeline_key = (str(model_path), device_name)
         try:
-            pipeline = self._openvino_pipelines.get(pipeline_key)
-            if pipeline is None:
-                pipeline = openvino_genai.WhisperPipeline(str(model_path), device_name)
-                self._openvino_pipelines[pipeline_key] = pipeline
+            self.preload_openvino_pipeline(backend=backend, model_path=model_path, device=device)
+            pipeline = self._openvino_pipelines[(str(model_path), device_name)]
             kwargs: dict[str, Any] = {
                 "task": "transcribe",
                 "num_beams": beam_size,
