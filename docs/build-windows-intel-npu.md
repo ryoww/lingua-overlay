@@ -1,6 +1,6 @@
 # Windows Intel NPU向けビルド手順
 
-この手順は、Windows 11とIntel Core UltraのNPUを搭載した実機で、OpenVINO WhisperとCTranslate2 NLLBを使う開発用ビルドを作成するためのものです。
+この手順は、Windows 11とIntel Core UltraのNPUを搭載した実機で、OpenVINO WhisperとCTranslate2 QuickMTを使う開発用ビルドを作成するためのものです。
 現在のビルドはインストーラーやPythonワーカーを同梱しないため、リポジトリと`inference-worker/.venv`を残した状態で実行します。
 
 ## 対象環境
@@ -89,8 +89,19 @@ uv sync --locked --extra translation --extra openvino
 
 ## 翻訳モデル
 
-NLLB-200 distilled 600MをCTranslate2のINT8形式へ変換します。
-モデルはリポジトリ直下の`model/nllb-200-distilled-600M-ct2/`へ保存されます。
+Intel向け既定プリセットは、日英と英日の低遅延翻訳にQuickMTを使用します。
+
+QuickMTはCTranslate2 INT8形式で配布されるため、変換は不要です。
+
+```powershell
+uv sync --locked --group model-prep
+uv run --no-sync python scripts/prepare_models.py quickmt
+uv sync --locked --extra translation --extra openvino
+```
+
+QuickMTは`model/quickmt-ja-en-ct2/ja-en/`と`model/quickmt-ja-en-ct2/en-ja/`へ保存されます。
+
+中国語や韓国語なども日本語へ翻訳する場合は、NLLB-200 distilled 600MをCTranslate2のINT8形式へ変換します。
 
 ```powershell
 uv sync --locked --group model-prep
@@ -99,19 +110,12 @@ uv sync --locked --extra translation --extra openvino
 ```
 
 `--no-sync`は、直前に同期した変換環境を別の依存構成へ変更しないために指定します。
+
 `model-prep`には変換時だけ必要なPyTorchが含まれます。
-変換後はIntel NPU用runtimeへ必ず戻します。
-出力先が空でない場合は変換が停止するため、既存モデルを残すか置き換えるかを確認してから再実行します。
 
-日英・英日のみでよければ、CTranslate2 INT8形式で配布されるQuickMTを選べます。変換は不要です。
+モデル準備後はIntel NPU用runtimeへ必ず戻します。
 
-```powershell
-uv sync --locked --group model-prep
-uv run --no-sync python scripts/prepare_models.py quickmt
-uv sync --locked --extra translation --extra openvino
-```
-
-QuickMTは`model/quickmt-ja-en-ct2/ja-en/`と`model/quickmt-ja-en-ct2/en-ja/`へ保存されます。中国語・韓国語なども日本語へ翻訳する必要がある場合はNLLBを使ってください。
+出力先が空でない場合は処理が停止するため、既存モデルを残すか置き換えるかを確認してから再実行します。
 
 ## OpenVINO Whisperモデル
 
@@ -188,6 +192,15 @@ cargo check --manifest-path src-tauri/Cargo.toml
 pnpm tauri build --no-bundle
 ```
 
+Cargoを直接使う場合は、フロントエンドを先に生成し、Tauriのcustom protocolを必ず有効にします。
+
+```powershell
+pnpm build
+cargo build --manifest-path src-tauri/Cargo.toml --bins --features tauri/custom-protocol --release
+```
+
+`custom-protocol`なしのreleaseビルドは`localhost`を開き、`ERR_CONNECTION_REFUSED`になる場合があります。
+
 同じraw `.exe`ビルドを再現する場合は、リポジトリ直下から付属スクリプトを実行します。
 
 ```powershell
@@ -217,14 +230,21 @@ src-tauri\target\release\lingua-overlay.exe
 ## UI設定
 
 アプリを起動し、設定画面の「構成プリセット」で「Intel NPU・バランス」を選択します。
-このプリセットは、STTに`OpenVINO / NPU`と`whisper-small`を使い、翻訳に`CTranslate2 / CPU`と`NLLB-200 distilled-600M`を使います。
+
+このプリセットは、STTに`OpenVINO / NPU`と`whisper-small`を使い、翻訳に`CTranslate2 / CPU`と日英専用のQuickMTを使います。
+
+Whisperの言語判定は多言語autoのままなので、英語と日本語以外を認識した場合は原文だけを残し、翻訳エラーを診断へ表示します。
 
 「変更を適用」を押し、次の表示を確認します。
 
 - STTバックエンドが`openvino_npu`になっている。
 - STTモデルパスが`./model/whisper-small-openvino`になっている。
 - 翻訳バックエンドが`ctranslate2_cpu`になっている。
-- 翻訳モデルパスが`./model/nllb-200-distilled-600M-ct2`になっている。
+- 翻訳モデルパスが`./model/quickmt-ja-en-ct2`になっている。
+
+以前の設定でNLLBを保存している場合、プリセットの既定値は自動では反映されません。
+
+Intel NPUプリセットを選び直してから「変更を適用」を押してください。
 
 実バックエンドのモデル本体は初回推論時に読み込まれるため、設定の適用だけでは実音声の動作確認は完了しません。
 マイク入力で短い日英の発話を試し、STT RTF、翻訳時間、キュー深度を確認します。
@@ -239,7 +259,8 @@ src-tauri\target\release\lingua-overlay.exe
 - 30分以上の連続利用でSTT RTFとキュー深度が増え続けないこと。
 - バッテリー駆動時の発熱と消費電力が用途に収まること。
 
-現在の実音声処理は、VADが発話終了を確定してから文字起こしと翻訳を実行します。
+現在の実音声処理は、VADが発話終了を確定してから文字起こしを実行します。
+STT完了時に原文字幕を表示し、別ワーカーの翻訳が完了すると同じ字幕を更新します。
 発話途中の文字列はまだ生成しないため、表示遅延には発話終了待ち時間が含まれます。
 構成テストはモック専用なので、Intel NPUの実性能はセッション中の診断値で評価します。
 
@@ -258,7 +279,7 @@ Windowsを再起動した後、`uv run --no-sync`を付けたプローブを再�
 
 ### `model_not_found`になる
 
-リポジトリ直下の`model/whisper-small-openvino/`と`model/nllb-200-distilled-600M-ct2/`を確認します。
+リポジトリ直下の`model/whisper-small-openvino/`と`model/quickmt-ja-en-ct2/`を確認します。
 別の場所へ保存した場合は、UIのカスタム設定でモデルパスを合わせます。
 
 ### OpenVINOモデルの変換に失敗する
@@ -279,9 +300,11 @@ Visual Studio Build ToolsのC++ワークロード、Windows 11 SDK、WebView2 Ru
 
 ### アプリからPythonワーカーを起動できない
 
-`inference-worker/.venv/Scripts/lingua-inference-worker.exe`が存在することを確認します。
+`inference-worker/.venv/Scripts/python.exe`と、環境内の`lingua_inference_worker`パッケージが存在することを確認します。
 実行ファイルだけを別のディレクトリへコピーするとリポジトリを検出できないため、開発用ビルドはリポジトリ内から起動します。
-必要であれば、`LINGUA_INFERENCE_WORKER`にワーカー実行ファイルの絶対パスを設定します。
+必要であれば、`LINGUA_INFERENCE_WORKER`に代替ワーカー実行ファイルの絶対パスを設定します。
+
+通常起動ではSpeech用とTranslation用の二つのPython子プロセスが作られますが、Windowsではターミナルウィンドウを表示しません。
 
 ### 初回推論が遅い
 

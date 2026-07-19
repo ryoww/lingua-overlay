@@ -1,6 +1,14 @@
 # Lingua Inference Worker
 
-Lingua Overlayから起動する、ローカル推論用のPython 3.13常駐プロセスです。標準入出力にはUTF-8固定のJSON Linesプロトコルだけを流し、ログはUTF-8の標準エラーへ出します。Windowsのactive code pageや親プロセスの`PYTHONIOENCODING`には依存しません。基本環境には機械学習ライブラリを入れないため、`ping`、`probe`、`mock`、テストは軽量なまま動作します。
+Lingua Overlayから起動する、ローカル推論用のPython 3.13常駐プロセスです。
+
+アプリはSpeech用とTranslation用に、このワーカーを二つ起動します。
+
+標準入出力にはUTF-8固定のJSON Linesプロトコルだけを流し、ログはUTF-8の標準エラーへ出します。
+
+Windowsのactive code pageや親プロセスの`PYTHONIOENCODING`には依存しません。
+
+基本環境には機械学習ライブラリを入れないため、`ping`、`probe`、`mock`、テストは軽量なまま動作します。
 
 ## セットアップ
 
@@ -35,7 +43,11 @@ uv run --no-sync lingua-inference-worker
 
 端末用extraを同期済みの場合は、環境を変更しないように`--no-sync`を付けます。
 
-requestは`{"id":...,"method":...,"params":{...}}`、responseは成功時に`{"id":...,"ok":true,"result":...}`、失敗時に`{"id":...,"ok":false,"error":...}`です。1行につき1件を送受信します。
+requestは`{"id":...,"method":...,"params":{...}}`です。
+
+responseは成功時に`{"id":...,"ok":true,"result":...}`、失敗時に`{"id":...,"ok":false,"error":...}`です。
+
+1行につき1件を送受信します。
 
 ```json
 {"id":"health-1","method":"ping","params":{}}
@@ -50,10 +62,16 @@ requestは`{"id":...,"method":...,"params":{...}}`、responseは成功時に`{"i
 
 - `ping`: プロセスの生存確認。
 - `probe`: 導入済みmodule、CUDA device数、OpenVINO device、利用可能backendを返します。
-- `translate`: `mock`、`ctranslate2_cpu`、`ctranslate2_cuda`に対応します。sourceLanguage / targetLanguage は日本語（`jpn_Jpan`）と英語（`eng_Latn`）に加え、中国語（`zho_Hans` / `zho_Hant`）、韓国語（`kor_Hang`）、スペイン語、フランス語、ドイツ語などNLLB主要対応言語のISOコード（例: `zh`、`ko`、`fr`）を canonical な NLLB コードへ正規化します。
+- `translate`: `mock`、`ctranslate2_cpu`、`ctranslate2_cuda`に対応します。
 - `transcribe`: `mock`、`openvino_cpu`、`openvino_gpu`、`openvino_npu`、`faster_whisper_cuda`に対応します。
 
-翻訳runtimeは高品質なNLLB-200 distilled 600Mと、日英・英日専用の低遅延QuickMTをサポートします。QuickMTは英語と日本語だけに対応し、ほかの言語を日本語へ翻訳する場合はNLLBを選択してください。
+翻訳runtimeはNLLB-200 distilled 600Mと、日英と英日専用の低遅延QuickMTをサポートします。
+
+NLLBでは、sourceLanguageとtargetLanguageをNLLBのcanonicalな言語コードへ正規化します。
+
+QuickMTでは`jpn_Jpan`から`eng_Latn`と、その逆方向だけを受け付けます。
+
+ほかの言語を日本語へ翻訳する場合はNLLBを選択してください。
 
 `faster_whisper_cuda`の`device`は`cuda`、`cuda:0`、`cuda_0`形式に対応します。device indexはfaster-whisperへ独立した`device_index`として渡します。
 
@@ -86,7 +104,10 @@ uv run --no-sync python scripts/prepare_models.py nllb --quantization int8
 uv run --no-sync python scripts/prepare_models.py quickmt
 ```
 
-出力先が空でない場合は停止します。置き換えるときだけ`--force`を指定してください。
+出力先が空でない場合は停止します。
+
+置き換えるときだけ`--force`を指定してください。
+
 変換後は、使用する端末に対応するruntime extraを再同期してください。
 
 Intel NPU用OpenVINO Whisperは、通常workerとは分離したOpenVINO公式推奨の依存関係で変換します。
