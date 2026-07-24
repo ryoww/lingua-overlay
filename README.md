@@ -31,9 +31,11 @@ Tauri 2、React、TypeScript、Rust、Python 3.13で構成しています。現�
 
 システム音声を入力にした双方向リアルタイム翻訳のデモです。
 
-<video controls playsinline width="100%" src="./mov/demo.mp4"></video>
+<video controls playsinline width="100%">
+  <source src="https://raw.githubusercontent.com/ryoww/lingua-overlay/main/mov/demo.mp4" type="video/mp4">
+</video>
 
-[動画ファイルを開く](mov/demo.mp4)
+[動画ファイルを開く](https://github.com/ryoww/lingua-overlay/tree/main/mov)
 
 ## ビルド手順
 

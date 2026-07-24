@@ -31,9 +31,11 @@ See these documents for details:
 
 Real-time bidirectional translation from system audio.
 
-<video controls playsinline width="100%" src="./mov/demo.mp4"></video>
+<video controls playsinline width="100%">
+  <source src="https://raw.githubusercontent.com/ryoww/lingua-overlay/main/mov/demo.mp4" type="video/mp4">
+</video>
 
-[Open the video file](mov/demo.mp4)
+[Open the video file](https://github.com/ryoww/lingua-overlay/tree/main/mov)
 
 ## Build
 
