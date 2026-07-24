@@ -1,5 +1,7 @@
 # 現在の問題点
 
+[English version](en/current-issues.md) | 日本語
+
 最終更新日: 2026-07-19
 
 この文書は、Windows の Intel Core Ultra 7 155U 実機で確認した問題と、ソースコードから確認できる制約を記録する。

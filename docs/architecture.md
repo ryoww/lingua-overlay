@@ -1,5 +1,7 @@
 # Lingua Overlayのアーキテクチャ
 
+[English version](en/architecture.md) | 日本語
+
 Lingua Overlayは、画面表示、音声処理、実行制御、推論ランタイムを分離しています。
 
 TauriのIPCとイベントが画面とRustコアをつなぎ、UTF-8のJSON LinesがRustコアと二つのPythonワーカーをつなぎます。

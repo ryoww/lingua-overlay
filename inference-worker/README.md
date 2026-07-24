@@ -1,5 +1,7 @@
 # Lingua Inference Worker
 
+[English version](README.en.md) | 日本語
+
 Lingua Overlayから起動する、ローカル推論用のPython 3.13常駐プロセスです。
 
 アプリはSpeech用とTranslation用に、このワーカーを二つ起動します。

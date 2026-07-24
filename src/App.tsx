@@ -20,76 +20,26 @@ import {
   SPEECH_MODELS,
   TRANSLATION_MODELS,
 } from "./domain";
-import { probeEdgeTranslator, type EdgeTranslatorProbe } from "./edge-translator";
+import {
+  UI_LANGUAGE_STORAGE_KEY,
+  getCopy,
+  getLocalizedLabels,
+  translateCapabilityReason,
+  type UiLanguage,
+} from "./i18n";
 import { getTransport } from "./transport";
 
 type AppView = "settings" | "overlay";
 
 const transport = getTransport();
 
-const labels = {
-  presets: {
-    auto: "デモ（モデル不要・モック）",
-    m1_balanced: "M1 Air・バランス",
-    intel_npu_balanced: "Intel NPU・バランス（推奨）",
-    intel_gpu_balanced: "Intel iGPU・バランス（⚠ driver依存でBSOD例あり）",
-    rtx_quality: "RTX・高精度",
-    custom: "カスタム",
-  } satisfies Record<PresetId, string>,
-  speechBackend: {
-    mock: "モック（デモ）",
-    whisper_cpp_metal: "whisper.cpp / Metal",
-    openvino_npu: "OpenVINO / NPU",
-    openvino_gpu: "OpenVINO / Intel GPU",
-    whisper_cpp_cuda: "whisper.cpp / CUDA",
-    whisper_cpp_cpu: "whisper.cpp / CPU",
-  } satisfies Record<SpeechBackend, string>,
-  translationBackend: {
-    mock: "モック（デモ）",
-    ctranslate2_cpu: "CTranslate2 / CPU",
-    ctranslate2_cuda: "CTranslate2 / CUDA",
-    disabled: "翻訳なし",
-  } satisfies Record<TranslationBackend, string>,
-  device: {
-    auto: "自動",
-    cpu: "CPU",
-    metal: "Apple GPU (Metal)",
-    npu: "NPU",
-    gpu: "Intel GPU",
-    "cuda:0": "NVIDIA GPU 0",
-  } satisfies Record<string, string>,
-  compute: {
-    int8: "INT8",
-    q5_1: "Q5_1",
-    float16: "FP16",
-    float32: "FP32",
-  } satisfies Record<string, string>,
-  speechModel: {
-    "whisper-small": "Whisper small",
-    "whisper-medium": "Whisper medium",
-    "whisper-large-v3-turbo": "Whisper large-v3-turbo",
-    "whisper-large-v3": "Whisper large-v3",
-  } satisfies Record<string, string>,
-  translationModel: {
-    "nllb-200-distilled-600m": "NLLB-200 distilled 600M",
-    "quickmt-ja-en": "QuickMT 日↔英（高速）",
-  } satisfies Record<string, string>,
-};
-
 function getView(search: string): AppView {
   return new URLSearchParams(search).get("view") === "overlay" ? "overlay" : "settings";
 }
 
-function formatMemory(megabytes: number | null) {
-  if (megabytes === null) return "共有メモリ";
+function formatMemory(megabytes: number | null, language: UiLanguage) {
+  if (megabytes === null) return getCopy(language).sharedMemory;
   return `${(megabytes / 1024).toFixed(1)} GB`;
-}
-
-function formatEdgeTranslatorProbe(probe: EdgeTranslatorProbe | null) {
-  if (probe === null) return "確認中";
-  if (probe.status === "unsupported") return "未対応";
-  if (probe.status === "error") return "確認失敗";
-  return `日→英 ${probe.japaneseToEnglish} / 英→日 ${probe.englishToJapanese}`;
 }
 
 function replaceSettings<T extends Exclude<keyof AppSettings, "preset">>(
@@ -105,7 +55,8 @@ function StatusDot({ phase }: { phase: RuntimeStatus["phase"] }) {
   return <span className={`status-dot ${active ? "status-dot--active" : ""}`} aria-hidden="true" />;
 }
 
-function OverlayView() {
+function OverlayView({ language }: { language: UiLanguage }) {
+  const copy = getCopy(language);
   const [subtitle, setSubtitle] = useState<SubtitleUpdate | null>(null);
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -173,7 +124,7 @@ function OverlayView() {
     <main className="app app--overlay" data-view="overlay">
       <section
         className={`overlay-shell ${settings.overlay.locked ? "overlay-shell--locked" : "overlay-shell--editable"} ${panelVisible ? "overlay-shell--visible" : "overlay-shell--hidden"}`}
-        aria-label="字幕オーバーレイ"
+        aria-label={copy.overlayAria}
         aria-hidden={!panelVisible}
         style={{
           "--panel-opacity": settings.subtitle.opacity,
@@ -185,17 +136,17 @@ function OverlayView() {
             <StatusDot phase={isListening ? "running" : "idle"} />
             {isListening ? "LISTENING" : "READY"}
           </span>
-          <span className="overlay-mode">{settings.overlay.locked ? "ロック中・クリック透過" : "編集モード・ドラッグして移動"}</span>
+          <span className="overlay-mode">{settings.overlay.locked ? (language === "ja" ? "ロック中・クリック透過" : "Locked · clicks pass through") : (language === "ja" ? "編集モード・ドラッグして移動" : "Edit mode · drag to move")}</span>
         </header>
         <div className="subtitle-stack" aria-live="polite" aria-atomic="true">
           <p className="source-line" style={{ WebkitLineClamp: settings.subtitle.sourceLines }}>
-              <span>{subtitle?.committedSource || "音声を待っています"}</span>
+              <span>{subtitle?.committedSource || copy.waitingForAudio}</span>
               {settings.subtitle.showPartial && subtitle?.unstableSource && (
                 <span className="unstable-line">{subtitle.unstableSource}</span>
               )}
           </p>
           <p className="translation-line" style={{ WebkitLineClamp: settings.subtitle.translationLines }}>
-            {subtitle?.committedTranslation || "翻訳はここに表示されます"}
+            {subtitle?.committedTranslation || copy.translationAppearsHere}
           </p>
         </div>
       </section>
@@ -211,6 +162,7 @@ function SelectField<T extends string>({
   disabled = false,
   disabledOptions = {},
   optionLabels = {},
+  language,
 }: {
   label: string;
   value: T;
@@ -219,19 +171,19 @@ function SelectField<T extends string>({
   disabled?: boolean;
   disabledOptions?: Partial<Record<T, string>>;
   optionLabels?: Partial<Record<T, string>>;
+  language: UiLanguage;
 }) {
+  const copy = getCopy(language);
+  const localizedLabels = getLocalizedLabels(language);
   const labelMap = {
-    ...labels.presets,
-    ...labels.speechBackend,
-    ...labels.translationBackend,
-    ...labels.device,
-    ...labels.compute,
-    ...labels.speechModel,
-    ...labels.translationModel,
-    microphone: "マイク",
-    system: "システム音声",
-    mixed: "システム音声＋マイク",
-    utterance_end: "発話終了後",
+    ...localizedLabels.presets,
+    ...localizedLabels.speechBackend,
+    ...localizedLabels.translationBackend,
+    ...localizedLabels.device,
+    ...localizedLabels.compute,
+    ...localizedLabels.speechModel,
+    ...localizedLabels.translationModel,
+    ...copy.field,
   } as Record<string, string>;
 
   return (
@@ -240,7 +192,7 @@ function SelectField<T extends string>({
       <select value={value} onChange={(event) => onChange(event.target.value as T)} disabled={disabled}>
         {options.map((option) => (
           <option value={option} key={option} disabled={option in disabledOptions}>
-            {optionLabels[option] ?? labelMap[option] ?? option}{option in disabledOptions ? " — 利用不可" : ""}
+            {optionLabels[option] ?? labelMap[option] ?? option}{option in disabledOptions ? ` — ${copy.notAvailableSuffix}` : ""}
           </option>
         ))}
       </select>
@@ -248,18 +200,19 @@ function SelectField<T extends string>({
   );
 }
 
-function capabilityStatus<T>(capability: BackendCapability<T> | undefined) {
-  if (!capability) return { usable: false, label: "確認中", reason: "利用可否を確認しています" };
+function capabilityStatus<T>(capability: BackendCapability<T> | undefined, language: UiLanguage) {
+  const copy = getCopy(language);
+  if (!capability) return { usable: false, label: copy.checking, reason: copy.capabilityChecking };
   if (capability.available && capability.implemented) {
     if (capability.reason?.includes("worker起動時")) {
-      return { usable: true, label: "要実行時検証", reason: capability.reason };
+      return { usable: true, label: copy.verifyAtRuntime, reason: translateCapabilityReason(capability.reason, language) };
     }
-    return { usable: true, label: "利用可能", reason: capability.reason };
+    return { usable: true, label: copy.available, reason: translateCapabilityReason(capability.reason, language) };
   }
   if (capability.available && !capability.implemented) {
-    return { usable: false, label: "ランタイム未統合", reason: capability.reason ?? "推論ランタイムがまだ統合されていません" };
+    return { usable: false, label: copy.runtimeNotIntegrated, reason: translateCapabilityReason(capability.reason, language) ?? copy.runtimeNotIntegratedReason };
   }
-  return { usable: false, label: "利用不可", reason: capability.reason ?? "この端末では利用できません" };
+  return { usable: false, label: copy.unavailable, reason: translateCapabilityReason(capability.reason, language) ?? copy.unavailableReason };
 }
 
 function speechDevices(backend: SpeechBackend): readonly string[] {
@@ -315,7 +268,20 @@ function Metric({ label, value, tone = "default" }: { label: string; value: stri
   );
 }
 
-function SettingsView() {
+function LanguageToggle({ language, onChange }: { language: UiLanguage; onChange: (language: UiLanguage) => void }) {
+  const copy = getCopy(language);
+  return (
+    <button className="language-toggle" type="button" onClick={() => onChange(language === "ja" ? "en" : "ja")} aria-label={copy.switchLanguageAria}>
+      <span className={language === "ja" ? "language-toggle__active" : ""}>JA</span>
+      <span aria-hidden="true">/</span>
+      <span className={language === "en" ? "language-toggle__active" : ""}>EN</span>
+    </button>
+  );
+}
+
+function SettingsView({ language, onLanguageChange }: { language: UiLanguage; onLanguageChange: (language: UiLanguage) => void }) {
+  const copy = getCopy(language);
+  const labels = getLocalizedLabels(language);
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [isDirty, setIsDirty] = useState(false);
@@ -335,7 +301,7 @@ function SettingsView() {
   const [notice, setNotice] = useState<string>("");
   const [commandError, setCommandError] = useState<ParsedCommandError | null>(null);
   const [busy, setBusy] = useState(false);
-  const [edgeTranslatorProbe, setEdgeTranslatorProbe] = useState<EdgeTranslatorProbe | null>(null);
+  const [activeSection, setActiveSection] = useState("overview");
 
   function setDirty(dirty: boolean) {
     dirtyRef.current = dirty;
@@ -376,13 +342,22 @@ function SettingsView() {
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    void probeEdgeTranslator().then((result) => {
-      if (!cancelled) setEdgeTranslatorProbe(result);
-    });
-    return () => {
-      cancelled = true;
-    };
+    if (typeof IntersectionObserver === "undefined") return;
+
+    const sections = ["overview", "performance", "audio", "subtitle", "diagnostics"]
+      .map((id) => document.getElementById(id))
+      .filter((section): section is HTMLElement => section !== null);
+    if (sections.length === 0) return;
+
+    const observer = new IntersectionObserver((entries) => {
+      const visibleSection = entries
+        .filter((entry) => entry.isIntersecting)
+        .sort((left, right) => right.intersectionRatio - left.intersectionRatio)[0];
+      if (visibleSection?.target instanceof HTMLElement) setActiveSection(visibleSection.target.id);
+    }, { rootMargin: "-18% 0px -64% 0px", threshold: [0.1, 0.35, 0.7] });
+
+    sections.forEach((section) => observer.observe(section));
+    return () => observer.disconnect();
   }, []);
 
   const speechBackends = snapshot?.capabilities.speechBackends.map(({ backend }) => backend)
@@ -391,8 +366,8 @@ function SettingsView() {
     ?? (Object.keys(labels.translationBackend) as TranslationBackend[]);
   const selectedSpeechCapability = snapshot?.capabilities.speechBackends.find(({ backend }) => backend === settings.speech.backend);
   const selectedTranslationCapability = snapshot?.capabilities.translationBackends.find(({ backend }) => backend === settings.translation.backend);
-  const speechStatus = capabilityStatus(selectedSpeechCapability);
-  const translationStatus = capabilityStatus(selectedTranslationCapability);
+  const speechStatus = capabilityStatus(selectedSpeechCapability, language);
+  const translationStatus = capabilityStatus(selectedTranslationCapability, language);
   const disabledSpeechBackends = Object.fromEntries(
     snapshot?.capabilities.speechBackends
       .filter((capability) => !(capability.available && capability.implemented))
@@ -405,11 +380,17 @@ function SettingsView() {
   ) as Partial<Record<TranslationBackend, string>>;
 
   const hardwareSummary = useMemo(() => {
-    if (!snapshot) return "検出しています…";
-    const gpu = snapshot.hardware.gpus[0]?.name ?? "GPU情報なし";
-    const npu = snapshot.hardware.npus[0]?.name ?? "NPUなし";
+    if (!snapshot) return copy.detecting;
+    const gpu = snapshot.hardware.gpus[0]?.name ?? copy.noGpuInfo;
+    const npu = snapshot.hardware.npus[0]?.name ?? copy.noNpu;
     return `${gpu} · ${npu}`;
-  }, [snapshot]);
+  }, [copy, snapshot]);
+
+  const audioSourceLabel = {
+    microphone: copy.field.microphone,
+    system: copy.field.system,
+    mixed: copy.field.mixed,
+  }[settings.audio.source];
 
   function selectPreset(preset: PresetId) {
     if (preset === "custom") {
@@ -436,7 +417,7 @@ function SettingsView() {
     await withBusy(async () => {
       const next = runtime.isRunning ? await transport.stopSession() : await transport.startSession();
       setRuntime(next);
-      setNotice(next.isRunning ? "リアルタイム翻訳を開始しました" : "セッションを停止しました");
+      setNotice(next.isRunning ? copy.sessionStarted : copy.sessionStopped);
     });
   }
 
@@ -447,7 +428,7 @@ function SettingsView() {
       setSettings(next.settings);
       setRuntime(next.runtime);
       setDirty(false);
-      setNotice("設定を安全に適用しました");
+      setNotice(copy.applied);
     });
   }
 
@@ -460,7 +441,7 @@ function SettingsView() {
   async function runBenchmark() {
     await withBusy(async () => {
       setBenchmark(await transport.runBenchmark(settings));
-      setNotice("構成テストが完了しました");
+      setNotice(copy.benchmarkComplete);
     });
   }
 
@@ -469,36 +450,34 @@ function SettingsView() {
   return (
     <main className="app app--settings" data-view="settings">
       <aside className="sidebar">
-        <a href="#overview" className="brand" aria-label="Lingua Overlay ホーム">
+        <a href="#overview" className="brand" aria-label={copy.homeAria}>
           <span className="brand-mark" aria-hidden="true">L</span>
           <span><strong>Lingua</strong><small>Overlay</small></span>
         </a>
-        <nav aria-label="設定セクション">
-          <a href="#overview">概要</a>
-          <a href="#performance">AI・パフォーマンス</a>
-          <a href="#audio">音声</a>
-          <a href="#subtitle">字幕</a>
-          <a href="#diagnostics">診断</a>
+        <nav aria-label={copy.settingsNavAria}>
+          <a href="#overview" aria-current={activeSection === "overview" ? "page" : undefined}>{copy.overview}</a>
+          <a href="#performance" aria-current={activeSection === "performance" ? "page" : undefined}>{copy.performance}</a>
+          <a href="#audio" aria-current={activeSection === "audio" ? "page" : undefined}>{copy.audio}</a>
+          <a href="#subtitle" aria-current={activeSection === "subtitle" ? "page" : undefined}>{copy.subtitle}</a>
+          <a href="#diagnostics" aria-current={activeSection === "diagnostics" ? "page" : undefined}>{copy.diagnostics}</a>
         </nav>
         <div className="sidebar-foot">
-          <span className="runtime-pill"><StatusDot phase={runtime.phase} />{isListening ? "実行中" : "待機中"}</span>
-          <small>ローカル処理・音声は外部送信されません</small>
+          <span className="runtime-pill"><StatusDot phase={runtime.phase} />{isListening ? copy.running : copy.idle}</span>
+          <small>{copy.privacyNote}</small>
         </div>
       </aside>
 
       <div className="settings-content">
         <header className="topbar">
           <div>
-            <span className="eyebrow">REALTIME LOCAL TRANSLATION</span>
-            <h1>リアルタイム翻訳</h1>
+            <span className="eyebrow">{copy.eyebrow}</span>
+            <h1>{copy.title}</h1>
+            <p className="topbar-summary"><StatusDot phase={isListening ? "running" : "idle"} />{isListening ? copy.summaryRunning : copy.summaryIdle}</p>
           </div>
           <div className="topbar-actions">
+            <LanguageToggle language={language} onChange={onLanguageChange} />
             <button className="button button--ghost" onClick={() => void setOverlay({ visible: !settings.overlay.visible })}>
-              {settings.overlay.visible ? "オーバーレイを隠す" : "オーバーレイを表示"}
-            </button>
-            <button className={`button ${isListening ? "button--danger" : "button--primary"}`} onClick={() => void toggleSession()} disabled={busy}>
-              <span className="button-icon" aria-hidden="true">{isListening ? "■" : "●"}</span>
-              {isListening ? "停止" : "開始"}
+              {settings.overlay.visible ? copy.hideOverlay : copy.showOverlay}
             </button>
           </div>
         </header>
@@ -509,108 +488,122 @@ function SettingsView() {
             <strong>{commandError.message}</strong>
             {commandError.issues.length > 0 && (
               <ul>
-                {commandError.issues.map((issue) => <li key={`${issue.field}:${issue.message}`}><code>{issue.field}</code>：{issue.message}</li>)}
+                {commandError.issues.map((issue) => <li key={`${issue.field}:${issue.message}`}><code>{issue.field}</code>{language === "ja" ? "：" : ": "}{issue.message}</li>)}
               </ul>
             )}
           </div>
         )}
 
-        <section className="hero-card" id="overview" aria-labelledby="overview-heading">
-          <div>
-            <span className="section-kicker">OVERVIEW</span>
-            <h2 id="overview-heading">聞こえた言葉を、すぐそばに。</h2>
-            <p>日本語と英語を自動判定し、原文と翻訳を読みやすいオーバーレイへ表示します。</p>
+        <section className="overview-panel" id="overview" aria-labelledby="overview-heading">
+          <div className="overview-summary">
+            <div className="overview-heading-row">
+              <div>
+                <span className="section-kicker">{copy.overviewKicker}</span>
+                <h2 id="overview-heading">{copy.currentSession}</h2>
+              </div>
+              <span className="session-chip"><StatusDot phase={isListening ? "running" : "idle"} />{isListening ? copy.running : copy.idle}</span>
+            </div>
+            <dl className="overview-stats">
+              <div><dt>{copy.input}</dt><dd>{audioSourceLabel}</dd></div>
+              <div><dt>{copy.speechRecognition}</dt><dd>{labels.speechBackend[settings.speech.backend]}</dd></div>
+              <div><dt>{copy.translation}</dt><dd>{settings.translation.enabled ? labels.translationBackend[settings.translation.backend] : copy.disabled}</dd></div>
+            </dl>
             <div className="hero-actions">
-              <button className="button button--soft" onClick={() => void transport.injectDemoSubtitle()}>デモ字幕を表示</button>
+              <button className="button button--soft" onClick={() => void transport.injectDemoSubtitle()}>{copy.demoSubtitle}</button>
               <button className="text-button" onClick={() => void setOverlay({ locked: !settings.overlay.locked })}>
-                {settings.overlay.locked ? "編集モードに切り替え" : "位置をロック"}
+                {settings.overlay.locked ? copy.switchToEditMode : copy.lockPosition}
               </button>
             </div>
           </div>
-          <div className="live-preview" aria-label="字幕プレビュー">
-            <div className="preview-meta"><span><StatusDot phase={runtime.phase} />{isListening ? "LISTENING" : "PREVIEW"}</span><span>{settings.overlay.locked ? "LOCKED" : "EDIT"}</span></div>
+          <div className="live-preview" aria-label={copy.previewAria}>
+            <div className="preview-meta"><span><StatusDot phase={runtime.phase} />{isListening ? copy.listening : copy.preview}</span><span>{settings.overlay.locked ? copy.locked : copy.edit}</span></div>
             <p className="preview-source">I’ll send you the document tomorrow.<span> Please take a look…</span></p>
-            <p className="preview-translation">明日、その資料を送ります。</p>
+            <p className="preview-translation">{language === "ja" ? "明日、その資料を送ります。" : "I’ll send you the document tomorrow."}</p>
           </div>
         </section>
 
         <section className="section-block" id="performance" aria-labelledby="performance-heading">
           <div className="section-heading">
-            <div><span className="section-kicker">AI & PERFORMANCE</span><h2 id="performance-heading">AI・パフォーマンス</h2></div>
-            <SelectField label="構成プリセット" value={settings.preset} options={["auto", "m1_balanced", "intel_npu_balanced", "rtx_quality", "custom"]} optionLabels={labels.presets} onChange={selectPreset} />
+            <div><span className="section-kicker">{copy.performanceKicker}</span><h2 id="performance-heading">{copy.performance}</h2></div>
+            <SelectField language={language} label={copy.preset} value={settings.preset} options={["auto", "m1_balanced", "intel_npu_balanced", "rtx_quality", "custom"]} optionLabels={labels.presets} onChange={selectPreset} />
           </div>
 
           <div className="hardware-strip">
             <div className="hardware-icon" aria-hidden="true">⌁</div>
-            <div><span>検出されたハードウェア</span><strong>{snapshot?.hardware.cpuName ?? "確認中"}</strong><small>{hardwareSummary}</small></div>
-            <div className="hardware-memory"><span>使用可能メモリ</span><strong>{snapshot ? formatMemory(snapshot.hardware.availableMemoryMb) : "—"}</strong></div>
+            <div><span>{copy.detectedHardware}</span><strong>{snapshot?.hardware.cpuName ?? copy.checking}</strong><small>{hardwareSummary}</small></div>
+            <div className="hardware-memory"><span>{copy.availableMemory}</span><strong>{snapshot ? formatMemory(snapshot.hardware.availableMemoryMb, language) : "—"}</strong></div>
           </div>
 
           <div className="config-grid">
             <article className="config-card">
-              <header><span className="config-number">01</span><div><h3>音声認識</h3><p>Speech to text</p></div><span className="availability" title={speechStatus.reason ?? undefined}>{speechStatus.label}</span></header>
+              <header><span className="config-number">01</span><div><h3>{copy.sectionSpeech}</h3><p>{copy.speechToText}</p></div><span className="availability" title={speechStatus.reason ?? undefined}>{speechStatus.label}</span></header>
               {!speechStatus.usable && <p className="capability-reason">{speechStatus.reason}</p>}
               <div className="fields-grid">
-                <SelectField label="バックエンド" value={settings.speech.backend} options={speechBackends} disabledOptions={disabledSpeechBackends} onChange={(backend) => updateDraft((current) => ({ ...current, preset: "custom", speech: normalizeSpeechSettings(current.speech, { backend }) }))} />
-                <SelectField label="デバイス" value={settings.speech.device} options={speechDevices(settings.speech.backend)} onChange={(device) => updateDraft((current) => replaceSettings(current, "speech", { device }))} />
-                <SelectField label="モデル" value={settings.speech.model} options={SPEECH_MODELS} onChange={(model) => updateDraft((current) => ({ ...current, preset: "custom", speech: normalizeSpeechSettings(current.speech, { model }) }))} />
+                <SelectField language={language} label={copy.backend} value={settings.speech.backend} options={speechBackends} disabledOptions={disabledSpeechBackends} onChange={(backend) => updateDraft((current) => ({ ...current, preset: "custom", speech: normalizeSpeechSettings(current.speech, { backend }) }))} />
+                <SelectField language={language} label={copy.device} value={settings.speech.device} options={speechDevices(settings.speech.backend)} onChange={(device) => updateDraft((current) => replaceSettings(current, "speech", { device }))} />
+                <SelectField language={language} label={copy.model} value={settings.speech.model} options={SPEECH_MODELS} onChange={(model) => updateDraft((current) => ({ ...current, preset: "custom", speech: normalizeSpeechSettings(current.speech, { model }) }))} />
                 {settings.speech.backend === "openvino_npu" || settings.speech.backend === "openvino_gpu" ? (
                   <label className="field">
-                    <span>演算精度</span>
-                    <select disabled value="model_defined"><option value="model_defined">変換済みモデルで決定</option></select>
+                    <span>{copy.computeType}</span>
+                    <select disabled value="model_defined"><option value="model_defined">{copy.modelDefined}</option></select>
                   </label>
                 ) : (
-                  <SelectField label="演算精度" value={settings.speech.computeType} options={speechComputeTypes(settings.speech.backend)} onChange={(computeType) => updateDraft((current) => ({ ...current, preset: "custom", speech: normalizeSpeechSettings(current.speech, { computeType }) }))} />
+                  <SelectField language={language} label={copy.computeType} value={settings.speech.computeType} options={speechComputeTypes(settings.speech.backend)} onChange={(computeType) => updateDraft((current) => ({ ...current, preset: "custom", speech: normalizeSpeechSettings(current.speech, { computeType }) }))} />
                 )}
               </div>
             </article>
 
             <article className="config-card">
-              <header><span className="config-number">02</span><div><h3>翻訳</h3><p>Machine translation</p></div><span className="availability" title={translationStatus.reason ?? undefined}>{translationStatus.label}</span></header>
+              <header><span className="config-number">02</span><div><h3>{copy.sectionTranslation}</h3><p>{copy.machineTranslation}</p></div><span className="availability" title={translationStatus.reason ?? undefined}>{translationStatus.label}</span></header>
               {!translationStatus.usable && <p className="capability-reason">{translationStatus.reason}</p>}
-              <Toggle label="翻訳を有効にする" checked={settings.translation.enabled} onChange={(enabled) => updateDraft((current) => ({ ...current, preset: "custom", translation: normalizeTranslationSettings(current.translation, { enabled }) }))} />
+              <Toggle label={copy.enableTranslation} checked={settings.translation.enabled} onChange={(enabled) => updateDraft((current) => ({ ...current, preset: "custom", translation: normalizeTranslationSettings(current.translation, { enabled }) }))} />
               <div className="fields-grid">
-                <SelectField label="バックエンド" value={settings.translation.backend} options={translationBackends} disabled={!settings.translation.enabled} disabledOptions={disabledTranslationBackends} onChange={(backend) => updateDraft((current) => ({ ...current, preset: "custom", translation: normalizeTranslationSettings(current.translation, { backend }) }))} />
-                <SelectField label="デバイス" value={settings.translation.device} options={translationDevices(settings.translation.backend)} disabled={!settings.translation.enabled} onChange={(device) => updateDraft((current) => replaceSettings(current, "translation", { device }))} />
-                <SelectField label="モデル" value={settings.translation.model} options={TRANSLATION_MODELS} disabled={!settings.translation.enabled} onChange={(model) => updateDraft((current) => ({ ...current, preset: "custom", translation: normalizeTranslationSettings(current.translation, { model }) }))} />
-                <SelectField label="演算精度" value={settings.translation.computeType} options={translationComputeTypes(settings.translation.backend)} disabled={!settings.translation.enabled} onChange={(computeType) => updateDraft((current) => ({ ...current, preset: "custom", translation: normalizeTranslationSettings(current.translation, { computeType }) }))} />
+                <SelectField language={language} label={copy.backend} value={settings.translation.backend} options={translationBackends} disabled={!settings.translation.enabled} disabledOptions={disabledTranslationBackends} onChange={(backend) => updateDraft((current) => ({ ...current, preset: "custom", translation: normalizeTranslationSettings(current.translation, { backend }) }))} />
+                <SelectField language={language} label={copy.device} value={settings.translation.device} options={translationDevices(settings.translation.backend)} disabled={!settings.translation.enabled} onChange={(device) => updateDraft((current) => replaceSettings(current, "translation", { device }))} />
+                <SelectField language={language} label={copy.model} value={settings.translation.model} options={TRANSLATION_MODELS} disabled={!settings.translation.enabled} onChange={(model) => updateDraft((current) => ({ ...current, preset: "custom", translation: normalizeTranslationSettings(current.translation, { model }) }))} />
+                <SelectField language={language} label={copy.computeType} value={settings.translation.computeType} options={translationComputeTypes(settings.translation.backend)} disabled={!settings.translation.enabled} onChange={(computeType) => updateDraft((current) => ({ ...current, preset: "custom", translation: normalizeTranslationSettings(current.translation, { computeType }) }))} />
               </div>
             </article>
           </div>
 
           <div className="apply-row">
-            <p>{isDirty ? "未適用の変更があります。" : "モデルの変更は発話終了後に安全に切り替わります。"}</p>
-            <button className="button button--soft" onClick={() => void runBenchmark()} disabled={busy}>構成をテスト</button>
-            <button className="button button--primary" onClick={() => void applySettings()} disabled={busy}>変更を適用</button>
+            <div className="apply-row__inner">
+              <p>{isDirty ? copy.unappliedChanges : copy.safeModelSwitch}</p>
+              <button className={`button ${isListening ? "button--danger" : "button--soft"}`} onClick={() => void toggleSession()} disabled={busy}>
+                <span className="button-icon" aria-hidden="true">{isListening ? "■" : "●"}</span>
+                {isListening ? copy.stop : copy.start}
+              </button>
+              <button className="button button--soft" onClick={() => void runBenchmark()} disabled={busy}>{copy.benchmark}</button>
+              <button className="button button--primary" onClick={() => void applySettings()} disabled={busy}>{copy.applyChanges}</button>
+            </div>
           </div>
         </section>
 
         <div className="two-column">
           <section className="section-block compact-section" id="audio" aria-labelledby="audio-heading">
-            <div className="section-heading"><div><span className="section-kicker">AUDIO</span><h2 id="audio-heading">音声</h2></div></div>
-            <SelectField label="入力元" value={settings.audio.source} options={["system", "microphone", "mixed"]} disabledOptions={{ mixed: "混合入力は未実装です" }} onChange={(source) => updateDraft((current) => replaceSettings(current, "audio", { source }))} />
-            <Toggle label="VAD（発話区間検出）" description="無音時の処理を止めて負荷を抑えます" checked={settings.audio.vad.enabled} onChange={(enabled) => updateDraft((current) => ({ ...current, preset: "custom", audio: { ...current.audio, vad: { ...current.audio.vad, enabled } } }))} />
-            <label className="range-field"><span><strong>発話終了待ち</strong><output>{settings.audio.vad.silenceMs} ms</output></span><input type="range" min="300" max="1200" step="100" value={settings.audio.vad.silenceMs} onChange={(event) => updateDraft((current) => ({ ...current, preset: "custom", audio: { ...current.audio, vad: { ...current.audio.vad, silenceMs: Number(event.target.value) } } }))} /></label>
+            <div className="section-heading"><div><span className="section-kicker">{copy.audioKicker}</span><h2 id="audio-heading">{copy.audio}</h2></div></div>
+            <SelectField language={language} label={copy.inputSource} value={settings.audio.source} options={["system", "microphone", "mixed"]} disabledOptions={{ mixed: language === "ja" ? "混合入力は未実装です" : "Mixed input is not implemented" }} onChange={(source) => updateDraft((current) => replaceSettings(current, "audio", { source }))} />
+            <Toggle label={copy.vad} description={copy.vadDescription} checked={settings.audio.vad.enabled} onChange={(enabled) => updateDraft((current) => ({ ...current, preset: "custom", audio: { ...current.audio, vad: { ...current.audio.vad, enabled } } }))} />
+            <label className="range-field"><span><strong>{copy.speechEndWait}</strong><output>{settings.audio.vad.silenceMs} ms</output></span><input type="range" min="300" max="1200" step="100" value={settings.audio.vad.silenceMs} onChange={(event) => updateDraft((current) => ({ ...current, preset: "custom", audio: { ...current.audio, vad: { ...current.audio.vad, silenceMs: Number(event.target.value) } } }))} /></label>
           </section>
 
           <section className="section-block compact-section" id="subtitle" aria-labelledby="subtitle-heading">
-            <div className="section-heading"><div><span className="section-kicker">SUBTITLE</span><h2 id="subtitle-heading">字幕</h2></div></div>
-            <SelectField label="翻訳開始タイミング" value={settings.subtitle.timing} options={["utterance_end"]} onChange={(timing) => updateDraft((current) => replaceSettings(current, "subtitle", { timing }))} />
-            <Toggle label="発話中の認識状態を表示" description="実音声では「認識中…」を表示します。未確定文字列はモックデモのみです" checked={settings.subtitle.showPartial} onChange={(showPartial) => updateDraft((current) => replaceSettings(current, "subtitle", { showPartial }))} />
-            <label className="range-field"><span><strong>背景の濃さ</strong><output>{Math.round(settings.subtitle.opacity * 100)}%</output></span><input type="range" min="0.35" max="0.9" step="0.05" value={settings.subtitle.opacity} onChange={(event) => updateDraft((current) => replaceSettings(current, "subtitle", { opacity: Number(event.target.value) }))} /></label>
+            <div className="section-heading"><div><span className="section-kicker">{copy.subtitleKicker}</span><h2 id="subtitle-heading">{copy.subtitle}</h2></div></div>
+            <SelectField language={language} label={copy.translationStartTiming} value={settings.subtitle.timing} options={["utterance_end"]} onChange={(timing) => updateDraft((current) => replaceSettings(current, "subtitle", { timing }))} />
+            <Toggle label={copy.showRecognitionState} description={copy.recognitionStateDescription} checked={settings.subtitle.showPartial} onChange={(showPartial) => updateDraft((current) => replaceSettings(current, "subtitle", { showPartial }))} />
+            <label className="range-field"><span><strong>{copy.backgroundOpacity}</strong><output>{Math.round(settings.subtitle.opacity * 100)}%</output></span><input type="range" min="0.35" max="0.9" step="0.05" value={settings.subtitle.opacity} onChange={(event) => updateDraft((current) => replaceSettings(current, "subtitle", { opacity: Number(event.target.value) }))} /></label>
           </section>
         </div>
 
         <section className="section-block diagnostics" id="diagnostics" aria-labelledby="diagnostics-heading">
-          <div className="section-heading"><div><span className="section-kicker">DIAGNOSTICS</span><h2 id="diagnostics-heading">診断</h2></div><span className="runtime-pill"><StatusDot phase={runtime.phase} />{runtime.error ?? (runtime.isRunning ? "実行中" : "正常")}</span></div>
+          <div className="section-heading"><div><span className="section-kicker">{copy.diagnosticsKicker}</span><h2 id="diagnostics-heading">{copy.diagnostics}</h2></div><span className="runtime-pill"><StatusDot phase={runtime.phase} />{runtime.error ?? (runtime.isRunning ? copy.running : copy.normal)}</span></div>
           <div className="metrics-grid">
-            <Metric label="STT RTF" value={runtime.sttRtf?.toFixed(2) ?? benchmark?.sttRtf.toFixed(2) ?? "—"} tone="good" />
-            <Metric label="Edge 翻訳 API" value={formatEdgeTranslatorProbe(edgeTranslatorProbe)} />
-            <Metric label="翻訳時間" value={runtime.translationMs !== null ? `${runtime.translationMs} ms` : benchmark ? `${benchmark.translationMs} ms` : "—"} />
-            <Metric label="推定総遅延" value={benchmark ? `${(benchmark.totalMs / 1000).toFixed(1)} 秒` : "未計測"} />
-            <Metric label="処理キュー" value={`${runtime.queueDepth} 件`} tone="good" />
-            <Metric label="STTバックエンド" value={labels.speechBackend[runtime.activeSpeechBackend]} />
-            <Metric label="テスト種別" value={benchmark ? (benchmark.simulated ? "シミュレーション" : "実測") : "—"} />
+            <Metric label={copy.sttRtf} value={runtime.sttRtf?.toFixed(2) ?? benchmark?.sttRtf.toFixed(2) ?? "—"} tone="good" />
+            <Metric label={copy.translationTime} value={runtime.translationMs !== null ? `${runtime.translationMs} ms` : benchmark ? `${benchmark.translationMs} ms` : "—"} />
+            <Metric label={copy.estimatedLatency} value={benchmark ? `${(benchmark.totalMs / 1000).toFixed(1)} ${language === "ja" ? "秒" : "sec"}` : copy.unmeasured} />
+            <Metric label={copy.processingQueue} value={`${runtime.queueDepth} ${copy.queueItems}`} tone="good" />
+            <Metric label={copy.sttBackend} value={labels.speechBackend[runtime.activeSpeechBackend]} />
+            <Metric label={copy.testType} value={benchmark ? (benchmark.simulated ? copy.simulation : copy.measured) : "—"} />
           </div>
         </section>
       </div>
@@ -619,5 +612,23 @@ function SettingsView() {
 }
 
 export default function App() {
-  return getView(window.location.search) === "overlay" ? <OverlayView /> : <SettingsView />;
+  const [language, setLanguage] = useState<UiLanguage>(() => {
+    try {
+      return window.localStorage.getItem(UI_LANGUAGE_STORAGE_KEY) === "en" ? "en" : "ja";
+    } catch {
+      return "ja";
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, language);
+    } catch {
+      // Local storage can be unavailable in restricted WebViews.
+    }
+  }, [language]);
+
+  return getView(window.location.search) === "overlay"
+    ? <OverlayView language={language} />
+    : <SettingsView language={language} onLanguageChange={setLanguage} />;
 }

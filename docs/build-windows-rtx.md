@@ -1,5 +1,7 @@
 # Windows RTX向け実推論ビルド手順
 
+[English version](en/build-windows-rtx.md) | 日本語
+
 この手順は、NVIDIA GPUを搭載したWindows PCで、whisper.cpp CUDAとCTranslate2 CUDAを使うためのものです。
 現在の検証対象はRTX 4060 Ti 16 GB、Windows 11、Python 3.13です。
 生成するexeはモデルとPythonワーカーを内包しないため、リポジトリの配置を維持して起動します。

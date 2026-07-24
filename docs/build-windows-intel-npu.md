@@ -1,5 +1,7 @@
 # Windows Intel NPU向けビルド手順
 
+[English version](en/build-windows-intel-npu.md) | 日本語
+
 この手順は、Windows 11とIntel Core UltraのNPUを搭載した実機で、OpenVINO WhisperとCTranslate2 QuickMTを使う開発用ビルドを作成するためのものです。
 現在のビルドはインストーラーやPythonワーカーを同梱しないため、リポジトリと`inference-worker/.venv`を残した状態で実行します。
 

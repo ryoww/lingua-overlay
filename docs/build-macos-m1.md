@@ -1,5 +1,7 @@
 # MacBook Air M1でpullしてビルドする
 
+[English version](en/build-macos-m1.md) | 日本語
+
 対象はApple Silicon搭載MacBook Air M1とmacOS 14.6以降です。
 STTにはwhisper.cppのMetalバックエンドを使い、翻訳にはCTranslate2のCPUバックエンドを使います。
 
@@ -47,6 +49,16 @@ cd lingua-overlay
 pnpm install --frozen-lockfile
 ```
 
+依存関係とモデルの準備、Metal feature付きreleaseビルドまでをまとめて行う場合は、リポジトリ直下から次を実行できます。
+
+```bash
+bash scripts/build-macos-m1.sh
+```
+
+このスクリプトはNode.js、pnpm、Rust、uv、Homebrew LLVM、Xcode Command Line Toolsが導入済みであることを確認します。
+NLLBをCTranslate2 INT8へ変換し、whisper.cpp用`ggml-small-q5_1.bin`をダウンロードします。
+モデルがすでに存在する場合はSHA-256を検証して再利用します。
+
 PythonワーカーはPython 3.13を使用します。
 
 ```bash
@@ -56,6 +68,9 @@ cd ..
 ```
 
 ## モデルを準備する
+
+上記のスクリプトを実行した場合、この節のNLLB変換とWhisperモデル配置は完了しています。
+手動で準備する場合は次の手順を使用します。
 
 必要な配置は次のとおりです。
 

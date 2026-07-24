@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, vi } from "vitest";
 import App from "./App";
 import { DEFAULT_SETTINGS, normalizeSpeechSettings, normalizeTranslationSettings } from "./domain";
+import { UI_LANGUAGE_STORAGE_KEY } from "./i18n";
 import { emitMockSubtitle, getTransport, resetMockTransport } from "./transport";
 
 function endedSubtitle(sequence: number, committedSource = "The subtitle is final.") {
@@ -19,6 +20,7 @@ function endedSubtitle(sequence: number, committedSource = "The subtitle is fina
 describe("App", () => {
   beforeEach(() => {
     resetMockTransport();
+    window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
     window.history.replaceState({}, "", "/");
   });
 
@@ -35,6 +37,16 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "開始" })).toBeEnabled();
     expect(screen.getByRole("option", { name: "デモ（モデル不要・モック）" })).toBeVisible();
     expect(screen.queryByText("自動（検出結果を使用）")).toBeNull();
+  });
+
+  it("UI言語を日本語と英語で切り替えて保存する", async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole("button", { name: "英語に切り替え" }));
+
+    expect(await screen.findByRole("heading", { name: "Realtime translation" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Switch to Japanese" })).toBeVisible();
+    expect(window.localStorage.getItem(UI_LANGUAGE_STORAGE_KEY)).toBe("en");
   });
 
   it("RTXプリセットを選ぶとCUDA向けの構成を反映する", async () => {
