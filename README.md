@@ -6,6 +6,15 @@ Lingua Overlayは、PC内の音声をローカルで文字起こしし、翻訳�
 
 Tauri 2、React、TypeScript、Rust、Python 3.13で構成しています。現在開発中です。
 
+
+## デモ
+
+システム音声を入力にした双方向リアルタイム翻訳のデモです。
+
+
+
+https://github.com/user-attachments/assets/63a0a3fa-2331-4873-8d80-280b39cd0299
+
 ## 概要
 
 - 音声認識と翻訳は別のローカルワーカーで処理します。
@@ -27,15 +36,9 @@ Tauri 2、React、TypeScript、Rust、Python 3.13で構成しています。現�
 - [改善提案](docs/improvements.md)
 - [推論ワーカーの仕様](inference-worker/README.md)
 
-## デモ
 
-システム音声を入力にした双方向リアルタイム翻訳のデモです。
 
-<video controls playsinline width="100%">
-  <source src="https://raw.githubusercontent.com/ryoww/lingua-overlay/main/mov/demo.mp4" type="video/mp4">
-</video>
 
-[動画ファイルを開く](https://github.com/ryoww/lingua-overlay/tree/main/mov)
 
 ## ビルド手順
 
