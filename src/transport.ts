@@ -1,5 +1,6 @@
 import type {
   AppEventMap,
+  AudioDeviceInfo,
   AppSettings,
   AppSnapshot,
   BenchmarkResult,
@@ -13,6 +14,8 @@ type Unlisten = () => void;
 
 export interface AppTransport {
   getAppSnapshot(): Promise<AppSnapshot>;
+  listAudioInputDevices(): Promise<AudioDeviceInfo[]>;
+  listAudioOutputDevices(): Promise<AudioDeviceInfo[]>;
   saveSettings(settings: AppSettings): Promise<void>;
   applySettings(settings: AppSettings): Promise<AppSnapshot>;
   startSession(): Promise<RuntimeStatus>;
@@ -44,6 +47,16 @@ const idleRuntime: RuntimeStatus = {
   queueDepth: 0,
   error: null,
 };
+
+const mockAudioInputDevices: AudioDeviceInfo[] = [
+  { id: "mock-default-microphone", name: "既定のマイク", isDefault: true },
+  { id: "mock-usb-microphone", name: "USB Microphone", isDefault: false },
+];
+
+const mockAudioOutputDevices: AudioDeviceInfo[] = [
+  { id: "mock-default-speakers", name: "既定のスピーカー", isDefault: true },
+  { id: "mock-headphones", name: "Headphones", isDefault: false },
+];
 
 function createMockSnapshot(): AppSnapshot {
   return {
@@ -108,6 +121,14 @@ class MockTransport implements AppTransport {
 
   async getAppSnapshot() {
     return structuredClone(this.snapshot);
+  }
+
+  async listAudioInputDevices() {
+    return structuredClone(mockAudioInputDevices);
+  }
+
+  async listAudioOutputDevices() {
+    return structuredClone(mockAudioOutputDevices);
   }
 
   async saveSettings(settings: AppSettings) {
@@ -209,6 +230,8 @@ class TauriTransport implements AppTransport {
   }
 
   getAppSnapshot() { return this.invoke<AppSnapshot>("get_app_snapshot"); }
+  listAudioInputDevices() { return this.invoke<AudioDeviceInfo[]>("list_audio_input_devices"); }
+  listAudioOutputDevices() { return this.invoke<AudioDeviceInfo[]>("list_audio_output_devices"); }
   saveSettings(settings: AppSettings) { return this.invoke<void>("save_settings", { settings }); }
   applySettings(settings: AppSettings) { return this.invoke<AppSnapshot>("apply_settings", { settings }); }
   startSession() { return this.invoke<RuntimeStatus>("start_session"); }

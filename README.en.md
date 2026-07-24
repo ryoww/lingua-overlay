@@ -27,6 +27,14 @@ See these documents for details:
 - [Improvement proposals](docs/en/improvements.md)
 - [Inference worker specification](inference-worker/README.en.md)
 
+## Demo
+
+Real-time bidirectional translation from system audio.
+
+<video controls playsinline width="100%" src="./mov/demo.mp4"></video>
+
+[Open the video file](mov/demo.mp4)
+
 ## Build
 
 ### Common prerequisites

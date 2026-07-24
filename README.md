@@ -27,6 +27,14 @@ Tauri 2、React、TypeScript、Rust、Python 3.13で構成しています。現�
 - [改善提案](docs/improvements.md)
 - [推論ワーカーの仕様](inference-worker/README.md)
 
+## デモ
+
+システム音声を入力にした双方向リアルタイム翻訳のデモです。
+
+<video controls playsinline width="100%" src="./mov/demo.mp4"></video>
+
+[動画ファイルを開く](mov/demo.mp4)
+
 ## ビルド手順
 
 ### 共通の前提

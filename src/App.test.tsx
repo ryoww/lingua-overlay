@@ -39,6 +39,42 @@ describe("App", () => {
     expect(screen.queryByText("自動（検出結果を使用）")).toBeNull();
   });
 
+  it("入力元でシステム音声とマイクの混合を選択できる", async () => {
+    render(<App />);
+    await screen.findByText("Intel Core Ultra 7 155U");
+
+    const input = screen.getByLabelText("入力元");
+    const mixed = within(input).getByRole("option", { name: "システム音声＋マイク" });
+    expect(mixed).toBeEnabled();
+
+    fireEvent.change(input, { target: { value: "mixed" } });
+
+    expect(input).toHaveValue("mixed");
+  });
+
+  it("実際に利用できるマイク候補を選択できる", async () => {
+    render(<App />);
+    await screen.findByText("Intel Core Ultra 7 155U");
+
+    const microphone = screen.getByLabelText("マイクデバイス");
+    expect(within(microphone).getByRole("option", { name: "既定のマイク (既定のデバイス)" })).toBeVisible();
+    expect(within(microphone).getByRole("option", { name: "USB Microphone" })).toBeVisible();
+
+    fireEvent.change(microphone, { target: { value: "mock-usb-microphone" } });
+    expect(microphone).toHaveValue("mock-usb-microphone");
+  });
+
+  it("システム音声では出力デバイス候補を表示する", async () => {
+    render(<App />);
+    await screen.findByText("Intel Core Ultra 7 155U");
+
+    fireEvent.change(screen.getByLabelText("入力元"), { target: { value: "system" } });
+
+    const output = screen.getByLabelText("システム音声の出力先");
+    expect(within(output).getByRole("option", { name: "既定のスピーカー (既定のデバイス)" })).toBeVisible();
+    expect(within(output).getByRole("option", { name: "Headphones" })).toBeVisible();
+  });
+
   it("UI言語を日本語と英語で切り替えて保存する", async () => {
     render(<App />);
 
@@ -202,6 +238,35 @@ describe("App", () => {
     expect(within(overlay).getByText("明日、その資料を送ります。お時間のあるときにご確認ください。")).toBeVisible();
     expect(within(overlay).getByText("LISTENING")).toBeVisible();
     expect(overlay.querySelector("[data-tauri-drag-region]")).toBeNull();
+  });
+
+  it("新しい字幕が来ても直前の字幕を履歴として残す", async () => {
+    window.history.replaceState({}, "", "/?view=overlay");
+    render(<App />);
+
+    const overlay = await screen.findByRole("region", { name: "字幕オーバーレイ" });
+    act(() => emitMockSubtitle(endedSubtitle(2, "最初の発話です。")));
+    act(() => emitMockSubtitle(endedSubtitle(3, "次の発話です。")));
+
+    expect(within(overlay).getByText("最初の発話です。")).toBeVisible();
+    expect(within(overlay).getByText("次の発話です。")).toBeVisible();
+    expect(within(overlay).getAllByText("字幕が確定しました。")).toHaveLength(2);
+  });
+
+  it("履歴が増えても字幕欄を最新位置へ追従させる", async () => {
+    window.history.replaceState({}, "", "/?view=overlay");
+    render(<App />);
+
+    const overlay = await screen.findByRole("region", { name: "字幕オーバーレイ" });
+    const stack = overlay.querySelector<HTMLElement>(".subtitle-stack");
+    expect(stack).not.toBeNull();
+    Object.defineProperty(stack!, "scrollHeight", { configurable: true, value: 900 });
+    const scrollTop = vi.spyOn(stack!, "scrollTop", "set");
+
+    act(() => emitMockSubtitle(endedSubtitle(2, "一つ目の発話")));
+    act(() => emitMockSubtitle(endedSubtitle(3, "二つ目の発話")));
+
+    expect(scrollTop).toHaveBeenCalledWith(900);
   });
 
   it("未実装の字幕タイミングを表示せず発話中状態の説明を表示する", async () => {

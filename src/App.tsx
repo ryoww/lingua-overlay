@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppSettings,
   AppSnapshot,
+  AudioDeviceInfo,
   BackendCapability,
   BenchmarkResult,
   ParsedCommandError,
@@ -31,6 +32,8 @@ import { getTransport } from "./transport";
 
 type AppView = "settings" | "overlay";
 
+const SUBTITLE_HISTORY_LIMIT = 3;
+
 const transport = getTransport();
 
 function getView(search: string): AppView {
@@ -55,14 +58,33 @@ function StatusDot({ phase }: { phase: RuntimeStatus["phase"] }) {
   return <span className={`status-dot ${active ? "status-dot--active" : ""}`} aria-hidden="true" />;
 }
 
+function hasSubtitleContent(subtitle: SubtitleUpdate) {
+  return subtitle.committedSource.trim().length > 0 || subtitle.committedTranslation.trim().length > 0;
+}
+
+function mergeSubtitleHistory(history: SubtitleUpdate[], next: SubtitleUpdate) {
+  if (history.length === 0 || history[history.length - 1].generationId !== next.generationId) {
+    return hasSubtitleContent(next) ? [next] : [];
+  }
+
+  const latest = history[history.length - 1];
+  if (next.committedSource !== latest.committedSource) {
+    return [...history, next].slice(-SUBTITLE_HISTORY_LIMIT);
+  }
+
+  return [...history.slice(0, -1), next];
+}
+
 function OverlayView({ language }: { language: UiLanguage }) {
   const copy = getCopy(language);
   const [subtitle, setSubtitle] = useState<SubtitleUpdate | null>(null);
+  const [subtitleHistory, setSubtitleHistory] = useState<SubtitleUpdate[]>([]);
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [panelVisible, setPanelVisible] = useState(false);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const visibilityGenerationRef = useRef(0);
+  const subtitleStackRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -71,12 +93,16 @@ function OverlayView({ language }: { language: UiLanguage }) {
     void transport.getAppSnapshot().then((snapshot) => {
       if (!cancelled) {
         setSubtitle(snapshot.subtitle);
+        setSubtitleHistory(hasSubtitleContent(snapshot.subtitle) ? [snapshot.subtitle] : []);
         setRuntime(snapshot.runtime);
         setSettings(snapshot.settings);
       }
     });
 
-    void transport.listen("subtitle-update", setSubtitle).then((unlisten) => unlisteners.push(unlisten));
+    void transport.listen("subtitle-update", (next) => {
+      setSubtitle(next);
+      setSubtitleHistory((current) => mergeSubtitleHistory(current, next));
+    }).then((unlisten) => unlisteners.push(unlisten));
     void transport.listen("runtime-status", setRuntime).then((unlisten) => unlisteners.push(unlisten));
     void transport.listen("app-snapshot", (snapshot) => setSettings(snapshot.settings)).then((unlisten) => unlisteners.push(unlisten));
 
@@ -118,7 +144,14 @@ function OverlayView({ language }: { language: UiLanguage }) {
     };
   }, [settings.overlay.locked, settings.subtitle.holdMs, subtitle]);
 
+  useEffect(() => {
+    const stack = subtitleStackRef.current;
+    if (!stack) return;
+    stack.scrollTop = stack.scrollHeight;
+  }, [subtitleHistory]);
+
   const isListening = runtime?.phase === "running" || subtitle?.isSpeaking;
+  const visibleHistory = subtitleHistory.length > 0 ? subtitleHistory : subtitle ? [subtitle] : [];
 
   return (
     <main className="app app--overlay" data-view="overlay">
@@ -138,16 +171,31 @@ function OverlayView({ language }: { language: UiLanguage }) {
           </span>
           <span className="overlay-mode">{settings.overlay.locked ? (language === "ja" ? "ロック中・クリック透過" : "Locked · clicks pass through") : (language === "ja" ? "編集モード・ドラッグして移動" : "Edit mode · drag to move")}</span>
         </header>
-        <div className="subtitle-stack" aria-live="polite" aria-atomic="true">
-          <p className="source-line" style={{ WebkitLineClamp: settings.subtitle.sourceLines }}>
-              <span>{subtitle?.committedSource || copy.waitingForAudio}</span>
-              {settings.subtitle.showPartial && subtitle?.unstableSource && (
-                <span className="unstable-line">{subtitle.unstableSource}</span>
-              )}
-          </p>
-          <p className="translation-line" style={{ WebkitLineClamp: settings.subtitle.translationLines }}>
-            {subtitle?.committedTranslation || copy.translationAppearsHere}
-          </p>
+        <div ref={subtitleStackRef} className="subtitle-stack" aria-live="polite" aria-atomic="false">
+          {visibleHistory.length === 0 && (
+            <div className="subtitle-entry subtitle-entry--latest">
+              <p className="source-line" style={{ WebkitLineClamp: settings.subtitle.sourceLines }}>{copy.waitingForAudio}</p>
+              <p className="translation-line" style={{ WebkitLineClamp: settings.subtitle.translationLines }}>{copy.translationAppearsHere}</p>
+            </div>
+          )}
+          {visibleHistory.map((entry, index) => {
+            const isLatest = index === visibleHistory.length - 1;
+            return (
+              <div className={`subtitle-entry ${isLatest ? "subtitle-entry--latest" : ""}`} key={`${entry.generationId}:${entry.sequence}:${index}`}>
+                <p className="source-line" style={{ WebkitLineClamp: settings.subtitle.sourceLines }}>
+                  <span>{entry.committedSource || (isLatest ? copy.waitingForAudio : "")}</span>
+                  {isLatest && settings.subtitle.showPartial && entry.unstableSource && (
+                    <span className="unstable-line">{entry.unstableSource}</span>
+                  )}
+                </p>
+                {(entry.committedTranslation || isLatest) && (
+                  <p className="translation-line" style={{ WebkitLineClamp: settings.subtitle.translationLines }}>
+                    {entry.committedTranslation || copy.translationAppearsHere}
+                  </p>
+                )}
+              </div>
+            );
+          })}
         </div>
       </section>
     </main>
@@ -254,9 +302,26 @@ function Toggle({ label, checked, onChange, description }: { label: string; chec
         <strong>{label}</strong>
         {description && <small>{description}</small>}
       </span>
+      <span className={`toggle-control ${checked ? "toggle-control--on" : ""}`} aria-hidden="true">
+        <span className="toggle-control__thumb" />
+      </span>
       <input className="toggle-input" type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
     </label>
   );
+}
+
+function audioDeviceOptions(devices: AudioDeviceInfo[], selectedId: string | null) {
+  const ids = devices.map((device) => device.id);
+  return selectedId && !ids.includes(selectedId) ? [selectedId, ...ids] : ids;
+}
+
+function audioDeviceLabels(devices: AudioDeviceInfo[], copy: ReturnType<typeof getCopy>, selectedId: string | null) {
+  const labels = Object.fromEntries(devices.map((device) => [
+    device.id,
+    device.isDefault ? `${device.name} (${copy.defaultDevice})` : device.name,
+  ]));
+  if (selectedId && !(selectedId in labels)) labels[selectedId] = selectedId;
+  return labels;
 }
 
 function Metric({ label, value, tone = "default" }: { label: string; value: string; tone?: "default" | "good" }) {
@@ -302,6 +367,10 @@ function SettingsView({ language, onLanguageChange }: { language: UiLanguage; on
   const [commandError, setCommandError] = useState<ParsedCommandError | null>(null);
   const [busy, setBusy] = useState(false);
   const [activeSection, setActiveSection] = useState("overview");
+  const [audioInputDevices, setAudioInputDevices] = useState<AudioDeviceInfo[]>([]);
+  const [audioOutputDevices, setAudioOutputDevices] = useState<AudioDeviceInfo[]>([]);
+  const [audioInputError, setAudioInputError] = useState(false);
+  const [audioOutputError, setAudioOutputError] = useState(false);
 
   function setDirty(dirty: boolean) {
     dirtyRef.current = dirty;
@@ -360,6 +429,33 @@ function SettingsView({ language, onLanguageChange }: { language: UiLanguage; on
     return () => observer.disconnect();
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    void transport.listAudioInputDevices()
+      .then((devices) => {
+        if (!cancelled) {
+          setAudioInputDevices(devices);
+          setAudioInputError(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAudioInputError(true);
+      });
+    void transport.listAudioOutputDevices()
+      .then((devices) => {
+        if (!cancelled) {
+          setAudioOutputDevices(devices);
+          setAudioOutputError(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAudioOutputError(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const speechBackends = snapshot?.capabilities.speechBackends.map(({ backend }) => backend)
     ?? (Object.keys(labels.speechBackend) as SpeechBackend[]);
   const translationBackends = snapshot?.capabilities.translationBackends.map(({ backend }) => backend)
@@ -391,6 +487,15 @@ function SettingsView({ language, onLanguageChange }: { language: UiLanguage; on
     system: copy.field.system,
     mixed: copy.field.mixed,
   }[settings.audio.source];
+  const selectedAudioDeviceId = settings.audio.deviceId;
+  const showsMicrophoneDevice = settings.audio.source === "microphone" || settings.audio.source === "mixed";
+  const audioDevices = showsMicrophoneDevice ? audioInputDevices : audioOutputDevices;
+  const audioDeviceLabel = showsMicrophoneDevice ? copy.microphoneDevice : copy.systemOutputDevice;
+  const audioDeviceOptionsList = audioDeviceOptions(audioDevices, selectedAudioDeviceId);
+  const audioDeviceOptionLabels = audioDeviceLabels(audioDevices, copy, selectedAudioDeviceId);
+  const audioDeviceEmptyLabel = showsMicrophoneDevice
+    ? (audioInputError ? copy.audioDeviceLoadError : copy.noMicrophones)
+    : (audioOutputError ? copy.audioDeviceLoadError : copy.noSystemOutputs);
 
   function selectPreset(preset: PresetId) {
     if (preset === "custom") {
@@ -582,7 +687,27 @@ function SettingsView({ language, onLanguageChange }: { language: UiLanguage; on
         <div className="two-column">
           <section className="section-block compact-section" id="audio" aria-labelledby="audio-heading">
             <div className="section-heading"><div><span className="section-kicker">{copy.audioKicker}</span><h2 id="audio-heading">{copy.audio}</h2></div></div>
-            <SelectField language={language} label={copy.inputSource} value={settings.audio.source} options={["system", "microphone", "mixed"]} disabledOptions={{ mixed: language === "ja" ? "混合入力は未実装です" : "Mixed input is not implemented" }} onChange={(source) => updateDraft((current) => replaceSettings(current, "audio", { source }))} />
+            <SelectField language={language} label={copy.inputSource} value={settings.audio.source} options={["system", "microphone", "mixed"]} onChange={(source) => updateDraft((current) => ({
+              ...current,
+              preset: "custom",
+              audio: {
+                ...current.audio,
+                source,
+                deviceId: current.audio.source === source ? current.audio.deviceId : null,
+              },
+            }))} />
+            <SelectField
+              language={language}
+              label={audioDeviceLabel}
+              value={selectedAudioDeviceId ?? ""}
+              options={audioDeviceOptionsList.length > 0 ? ["", ...audioDeviceOptionsList] : [""]}
+              optionLabels={{ "": audioDeviceOptionsList.length > 0 ? copy.defaultDevice : audioDeviceEmptyLabel, ...audioDeviceOptionLabels }}
+              onChange={(deviceId) => updateDraft((current) => ({
+                ...current,
+                preset: "custom",
+                audio: { ...current.audio, deviceId: deviceId || null },
+              }))}
+            />
             <Toggle label={copy.vad} description={copy.vadDescription} checked={settings.audio.vad.enabled} onChange={(enabled) => updateDraft((current) => ({ ...current, preset: "custom", audio: { ...current.audio, vad: { ...current.audio.vad, enabled } } }))} />
             <label className="range-field"><span><strong>{copy.speechEndWait}</strong><output>{settings.audio.vad.silenceMs} ms</output></span><input type="range" min="300" max="1200" step="100" value={settings.audio.vad.silenceMs} onChange={(event) => updateDraft((current) => ({ ...current, preset: "custom", audio: { ...current.audio, vad: { ...current.audio.vad, silenceMs: Number(event.target.value) } } }))} /></label>
           </section>

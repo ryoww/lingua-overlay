@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::domain::{
-    AppSettings, AudioSource, CapabilityMatrix, SpeechBackend, TranslationBackend, ValidationIssue,
+    AppSettings, CapabilityMatrix, SpeechBackend, TranslationBackend, ValidationIssue,
     is_supported_translation_model,
 };
 
@@ -202,13 +202,6 @@ pub fn validate_settings(
             &mut issues,
             "audio.overlapMs",
             "オーバーラップはチャンク長より短くしてください",
-        );
-    }
-    if require_implemented && settings.audio.source == AudioSource::Mixed {
-        issue(
-            &mut issues,
-            "audio.source",
-            "マイクとシステム音声の混合入力はまだ実装されていません",
         );
     }
     if !(500..=60_000).contains(&settings.subtitle.hold_ms) {
@@ -474,7 +467,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::{domain::Preset, hardware::build_capabilities};
+    use crate::{
+        domain::{AudioSource, Preset},
+        hardware::build_capabilities,
+    };
 
     fn test_capabilities() -> CapabilityMatrix {
         build_capabilities(&crate::domain::HardwareProfile {
@@ -545,13 +541,13 @@ mod tests {
     }
 
     #[test]
-    fn apply_validation_rejects_unimplemented_mixed_audio() {
+    fn apply_validation_accepts_mixed_audio() {
         let mut settings = AppSettings::default();
         settings.audio.source = AudioSource::Mixed;
 
         let issues = validate_settings(&settings, &test_capabilities(), true);
 
-        assert!(issues.iter().any(|issue| issue.field == "audio.source"));
+        assert!(!issues.iter().any(|issue| issue.field == "audio.source"));
     }
 
     #[test]

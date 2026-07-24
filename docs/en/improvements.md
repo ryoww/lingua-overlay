@@ -3,8 +3,7 @@
 English | [日本語](../improvements.md)
 
 This document organizes improvements found by reading the repository, with priority and rough effort estimates.
-The scope is the source code as of 2026-07-19.
-It only organizes proposals; no implementation is included.
+The scope is the source code as of 2026-07-24. It records unfinished proposals and completed items that should remain visible in the project history.
 
 Items already listed as known unimplemented work in [development status](status.md) are separated from new findings in the code because they have different characteristics.
 
@@ -32,10 +31,10 @@ Rough effort uses three levels:
 | 12 | Connect subtitle-position presets | Feature | Medium | S |
 | 13 | Evaluate replacing VAD | Quality | Medium | M |
 | 14 | Add partial text for real audio | Feature | Medium | L |
-| 15 | Mix input sources | Feature | Low | L |
+| 15 | Mix input sources | Completed | — | — |
 | 16 | Design the distribution format | Distribution | Low | L |
 
-Items 1–10 are new findings from the code. Items 11–16 are unimplemented items already listed in [development status](status.md).
+Items 1–10 are new findings from the code. Items 11–14 and 16 remain unfinished; item 15 is retained as a completed feature record.
 
 ## New findings from the code
 
@@ -160,10 +159,9 @@ During speech, the UI shows a fixed **Recognizing** status, and the STT result a
 Long utterances therefore produce subtitles several seconds late, affecting the perceived real-time behavior.
 Both the direct and worker engines need streaming support, so the effort is substantial.
 
-### 15. Mix input sources (low priority)
+### 15. Mix input sources (implemented; historical record)
 
-Simultaneous microphone and system-audio input is not implemented.
-It would support meetings where both the local speaker and the other party should be captured, but synchronizing and mixing two devices is costly, so confirm demand first.
+When mixed input is selected, the app captures the configured microphone and the default system output through separate CPAL streams, resamples both to 16 kHz, and applies RMS-preserving gain before mixing. This is available where Windows WASAPI loopback or macOS 14.6+ CoreAudio loopback is available.
 
 ### 16. Design the distribution format (low priority; high during distribution)
 

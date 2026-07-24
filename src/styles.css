@@ -686,12 +686,14 @@ a {
 }
 
 .toggle-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 20px;
   padding: 13px 0;
   color: #d1d4dc;
+  cursor: pointer;
   font-size: 0.75rem;
 }
 
@@ -710,35 +712,53 @@ a {
   font-weight: 500;
 }
 
-.toggle-input {
-  width: 34px;
-  height: 19px;
+.toggle-control {
+  display: inline-flex;
+  width: 42px;
+  height: 24px;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 2px;
   border: 1px solid var(--line-strong);
   border-radius: 999px;
-  appearance: none;
   background: #272a33;
-  transition: 140ms ease;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
+  transition: background 140ms ease, border-color 140ms ease;
 }
 
-.toggle-input::before {
+.toggle-control__thumb {
   display: block;
-  width: 13px;
-  height: 13px;
-  margin: 2px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
-  background: #8c919d;
-  content: "";
-  transition: 140ms ease;
+  background: #9ba0ab;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.36);
+  transition: transform 140ms var(--ease-out), background 140ms ease;
 }
 
-.toggle-input:checked {
+.toggle-control--on {
   border-color: rgba(132, 151, 255, 0.6);
   background: rgba(107, 127, 239, 0.62);
 }
 
-.toggle-input:checked::before {
-  transform: translateX(15px);
+.toggle-control--on .toggle-control__thumb {
+  transform: translateX(18px);
   background: #fff;
+}
+
+.toggle-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.toggle-row:focus-within .toggle-control {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
 }
 
 .apply-row {
@@ -782,6 +802,10 @@ a {
 
 .compact-section > .field {
   margin-bottom: 6px;
+}
+
+.compact-section > .field + .field {
+  margin-top: 10px;
 }
 
 .compact-section .toggle-row + .toggle-row,
@@ -866,6 +890,8 @@ a {
 .app--overlay {
   display: grid;
   align-items: end;
+  height: 100vh;
+  max-height: 100vh;
   min-height: 100vh;
   padding: clamp(12px, 3vw, 24px);
   overflow: hidden;
@@ -875,7 +901,10 @@ a {
 .overlay-shell {
   --panel-opacity: 0.66;
   --font-scale: 1;
+  display: flex;
+  flex-direction: column;
   width: min(100%, 920px);
+  max-height: calc(100vh - clamp(24px, 6vw, 48px));
   margin-inline: auto;
   padding: 14px 22px 20px;
   border: 1px solid rgba(255, 255, 255, 0.18);
@@ -888,6 +917,7 @@ a {
     inset 0 1px 0 rgba(255, 255, 255, 0.1);
   backdrop-filter: blur(24px) saturate(135%);
   -webkit-backdrop-filter: blur(24px) saturate(135%);
+  overflow: hidden;
   transform: translateZ(0);
   opacity: 1;
   transition: opacity 220ms ease, transform 220ms ease;
@@ -911,6 +941,7 @@ a {
 }
 
 .overlay-meta {
+  flex: 0 0 auto;
   min-height: 18px;
   color: rgba(220, 224, 237, 0.52);
 }
@@ -921,9 +952,42 @@ a {
 
 .subtitle-stack {
   display: grid;
-  gap: 5px;
+  flex: 1 1 auto;
+  gap: 13px;
+  max-height: min(70vh, 620px);
+  min-height: 0;
+  width: 100%;
   margin-top: 8px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
   text-align: center;
+}
+
+.subtitle-stack::-webkit-scrollbar {
+  display: none;
+}
+
+.subtitle-entry {
+  display: grid;
+  gap: 3px;
+  opacity: 0.42;
+  transform: scale(0.96);
+  transform-origin: center bottom;
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+
+.subtitle-entry--latest {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.subtitle-entry:not(.subtitle-entry--latest) .source-line {
+  font-size: calc(0.78rem * var(--font-scale));
+}
+
+.subtitle-entry:not(.subtitle-entry--latest) .translation-line {
+  font-size: calc(clamp(0.98rem, 2.2vw, 1.28rem) * var(--font-scale));
 }
 
 .source-line,

@@ -6,11 +6,14 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
-    audio_session::{AudioSession, validate_audio_source},
+    audio_session::{
+        AudioSession, list_audio_input_devices as discover_audio_input_devices,
+        list_audio_output_devices as discover_audio_output_devices, validate_audio_source,
+    },
     config::{ConfigStore, validate_settings},
     domain::{
-        AppSettings, AppSnapshot, BenchmarkResult, CapabilityMatrix, CommandError, HardwareProfile,
-        OverlaySettings, RuntimePhase, RuntimeStatus,
+        AppSettings, AppSnapshot, AudioDeviceInfo, BenchmarkResult, CapabilityMatrix, CommandError,
+        HardwareProfile, OverlaySettings, RuntimePhase, RuntimeStatus,
     },
     engines::{
         EngineEnvironment, create_speech_engine, create_translation_engine, discover_repo_root,
@@ -102,6 +105,17 @@ impl Drop for AppState {
 #[tauri::command]
 pub fn get_app_snapshot(state: State<'_, AppState>) -> AppSnapshot {
     state.snapshot()
+}
+
+#[tauri::command]
+pub fn list_audio_input_devices() -> Result<Vec<AudioDeviceInfo>, CommandError> {
+    discover_audio_input_devices().map_err(|error| CommandError::new("audio_devices_failed", error))
+}
+
+#[tauri::command]
+pub fn list_audio_output_devices() -> Result<Vec<AudioDeviceInfo>, CommandError> {
+    discover_audio_output_devices()
+        .map_err(|error| CommandError::new("audio_devices_failed", error))
 }
 
 #[tauri::command]
@@ -266,9 +280,8 @@ pub fn start_session_inner(app: &AppHandle, state: &AppState) -> Result<AppSnaps
         )
         .map_err(|error| {
             state.runtime.stop();
-            let code = if settings.audio.source == crate::domain::AudioSource::Mixed
-                || (settings.audio.source == crate::domain::AudioSource::System
-                    && !cfg!(any(windows, target_os = "macos")))
+            let code = if settings.audio.source == crate::domain::AudioSource::System
+                && !cfg!(any(windows, target_os = "macos"))
             {
                 "audio_source_unimplemented"
             } else {

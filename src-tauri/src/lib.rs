@@ -10,8 +10,9 @@ mod worker_client;
 
 use commands::{
     AppState, apply_overlay_window, apply_settings, get_app_snapshot, inject_demo_subtitle,
-    run_benchmark, save_settings, set_overlay_state, shutdown, start_session, stop_session,
-    toggle_overlay_lock, toggle_overlay_visibility, toggle_session,
+    list_audio_input_devices, list_audio_output_devices, run_benchmark, save_settings,
+    set_overlay_state, shutdown, start_session, stop_session, toggle_overlay_lock,
+    toggle_overlay_visibility, toggle_session,
 };
 use hardware::{build_capabilities, detect_hardware};
 use tauri::Manager;
@@ -82,11 +83,23 @@ pub fn run() {
             tray.build(app)?;
 
             if let Some(main_window) = app.get_webview_window("main") {
-                let window_to_hide = main_window.clone();
+                let app_handle = app.handle().clone();
                 main_window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        let _ = window_to_hide.hide();
+                        commands::shutdown(&app_handle);
+                        app_handle.exit(0);
+                    }
+                });
+            }
+
+            if let Some(overlay_window) = app.get_webview_window("overlay") {
+                let app_handle = app.handle().clone();
+                overlay_window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        commands::shutdown(&app_handle);
+                        app_handle.exit(0);
                     }
                 });
             }
@@ -95,6 +108,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_snapshot,
+            list_audio_input_devices,
+            list_audio_output_devices,
             save_settings,
             apply_settings,
             start_session,

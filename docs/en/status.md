@@ -4,7 +4,7 @@ English | [日本語](../status.md)
 
 This document distinguishes implemented features, conditionally working features, and unimplemented features.
 
-The source-code snapshot is from 2026-07-19.
+The source-code snapshot is from 2026-07-24.
 
 See [current issues](current-issues.md) for performance and failures checked on physical machines.
 
@@ -17,7 +17,7 @@ See [current issues](current-issues.md) for performance and failures checked on 
 | Microphone input | Implemented | Opens the OS default input device through CPAL. |
 | Windows system audio | Implemented | Opens the OS default output device through WASAPI loopback. |
 | macOS system audio | Conditional | Targets macOS 14.6 or later and requires system-audio recording permission. |
-| Mixed input | Not implemented | Microphone and system audio are not captured at the same time. |
+| Mixed input | Implemented (conditional) | On Windows or macOS 14.6+, captures the microphone and default system output as separate streams, resamples them to 16 kHz, and mixes them with RMS-preserving headroom. |
 | Audio preprocessing | Implemented | Mono conversion, resampling to 16 kHz, and Energy VAD. |
 | Partial speech text | Not implemented | Shows **Recognizing** during speech and commits STT after the utterance ends. |
 | Separate STT and translation | Implemented | Uses independent waiting queues, execution threads, and Python workers. |

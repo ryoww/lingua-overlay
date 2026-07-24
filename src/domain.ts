@@ -69,6 +69,12 @@ export interface AudioSettings {
   overlapMs: number;
 }
 
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
 export interface SubtitleSettings {
   showPartial: boolean;
   timing: TranslationTiming;

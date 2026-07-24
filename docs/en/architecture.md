@@ -73,8 +73,8 @@ Even when one inference path is slow, requests and responses from the other path
 
 Real audio is processed in this order:
 
-1. CPAL captures PCM from the default microphone or default output device.
-2. The Rust core mixes multi-channel audio to mono and incrementally resamples it to 16 kHz.
+1. CPAL captures PCM from the microphone or default output device. Mixed input captures both through separate streams at the same time.
+2. The Rust core converts each stream to mono and incrementally resamples it to 16 kHz; mixed input applies RMS-preserving gain to matching frames from both streams before mixing.
 3. Energy VAD evaluates 20 ms frames and determines an audio segment including the speech boundaries.
 4. The confirmed audio is added to the STT waiting queue.
 5. The Speech engine returns text and the detected language.
